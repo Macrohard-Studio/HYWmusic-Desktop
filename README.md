@@ -1,13 +1,13 @@
 # HYWmusic
 
-![version](https://img.shields.io/badge/version-2.0.0--beta2-blue)
+![version](https://img.shields.io/badge/version-2.0.0--rc1-blue)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-lightgrey)
 ![electron](https://img.shields.io/badge/Electron-33-47848F)
 ![license](https://img.shields.io/badge/license-Apache--2.0-green)
 
 HYWmusic（何意味音乐）—— 一款 Windows 桌面音乐播放器，多音源聚合搜索，开箱即用，无需注册登录。
 
-**v2.0.0-beta2**（2026-11-28）· [Apache License 2.0](./LICENSE) · 单文件便携版，双击即用
+**v2.0.0-rc1**（2026-12-02）· [Apache License 2.0](./LICENSE) · 单文件便携版，双击即用
 
 界面参考 LX Music 的布局：左侧导航 + 顶部搜索 + 歌曲列表 + 底部播放控制栏 + 歌词面板。
 音源默认走何意味音乐开放接口；也可以切到「本地（Beta）」使用内置的 **BR 自研引擎**，直接在本机请求音源、不经过服务器。
@@ -41,7 +41,7 @@ HYWmusic（何意味音乐）—— 一款 Windows 桌面音乐播放器，多�
 
 ### 音乐库（本地保存）
 
-- **试听列表**：自动记录最近播放（最多 200 首）
+- **试听列表**：自动记录最近播放（最多 300 首）
 - **我的收藏**：一键收藏/取消
 - **播放队列**：查看当前队列、单曲移除、清空、设为下一首播放
 - **我的歌单**：新建 / 重命名 / 删除，从歌曲菜单加入
@@ -95,7 +95,7 @@ HYWmusic（何意味音乐）—— 一款 Windows 桌面音乐播放器，多�
 | 打包 | `electron-builder`（单文件便携版，`npm run dist`） |
 | 自研引擎 | `engine/local.js`，纯 Node 模块，随 asar 一起打包 |
 
-渲染层通过 `contextBridge` 暴露的 `window.hyw` 调用主进程，所有网络请求经主进程代理，渲染进程 CSP 为 `default-src 'none'`，不直接联网。
+渲染层通过 `contextBridge` 暴露的 `window.hyw` 调用主进程，API 请求全部经主进程代理；封面与音频由渲染层直连 CDN（CSP 仅放行 `img-src` / `media-src`）。
 
 ---
 
@@ -124,9 +124,10 @@ hyw-desktop/
 │   │   ├── api.js       接口封装 / 平台与音质定义
 │   │   ├── lyrics.js    LRC 解析与翻译合并
 │   │   ├── player.js    播放内核（队列 / 取链 / 播放模式）
+│   │   ├── themes.js    12 套主题令牌
+│   │   ├── boot-theme.js 启动动画配色（先于 app.js 执行）
 │   │   └── app.js       界面与交互
 │   └── assets/          图标资源
-└── dist/                打包输出（正式产物在 ../version/<版本号>/）
 ```
 
 ---
@@ -135,24 +136,26 @@ hyw-desktop/
 
 ### 环境要求
 
-- Node.js 18+（推荐 22）
+- Node.js **20.19+ 或 22.12+**（lock 里多个依赖已要求该版本；推荐 22 LTS）
 - Windows（打包目标 win32-x64）
 
+在**包含 `package.json` 的目录**（本仓库的 `hyw-desktop/`）执行：
+
 ```bash
-cd hyw-desktop
 npm install
 npm start
 ```
 
-> Windows 上若存在 `ELECTRON_RUN_AS_NODE=1`，需先清除：
-> `env -u ELECTRON_RUN_AS_NODE npm start`
+> 若环境里存在 `ELECTRON_RUN_AS_NODE=1`，需先清除再启动。
+> bash / Git Bash 用 `env -u ELECTRON_RUN_AS_NODE npm start`；
+> 其它终端请先在当前会话里删除该环境变量，再执行 `npm start`。
 
 ---
 
 ## 打包
 
 ```bash
-npm run dist     # 单文件便携版（唯一交付形态）
+npm run dist     # 单文件便携版（唯一交付形态），产物在 dist/
 ```
 
 - 产出 `HYWmusic-Portable-<version>.exe`：双击即用，无需安装
@@ -178,7 +181,7 @@ node verify-credit.js dist/win-unpacked/resources/app.asar
 启动过程会写入日志：
 
 ```
-%LOCALAPPDATA%\Temp\HYWmusic\startup.log
+%LOCALAPPDATA%\Temp\HYWmusic-Data\startup.log
 ```
 
 | 日志表现 | 说明 |
@@ -187,7 +190,7 @@ node verify-credit.js dist/win-unpacked/resources/app.asar
 | 只有「创建主窗口」后中断 | 进程被外部终止，通常是杀毒软件拦截，请将安装目录加入白名单 |
 | 出现「拉起安全模式实例」 | 已触发自愈，下次启动以安全模式运行 |
 
-长期停留在安全模式（性能略低）时，删除 `%LOCALAPPDATA%\Temp\HYWmusic\safe-mode.flag` 后重启即可恢复。
+长期停留在安全模式（性能略低）时，删除 `%LOCALAPPDATA%\Temp\HYWmusic-Data\safe-mode.flag` 后重启即可恢复。
 
 ---
 

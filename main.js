@@ -27,6 +27,7 @@ const localEngine = require('./engine/local');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const nodeNet = require('net');
 const { spawn } = require('child_process');
 
 /* ------------------------------------------------------------------ */
@@ -131,15 +132,30 @@ let autoMs = 0;
 async function measureServer(url) {
   const t = Date.now();
   try {
-    await httpRequest(`${url}/music`, { timeout: 2500, raw: true });
+    // 测「轻量 JSON 接口」而不是整页 HTML：
+    // ① 冷启动时首页要 1.2s+，2.5s 超时容易误判为不可用（实测成品里 autoMs 恒为 0）
+    // ② raw:true 时 httpRequest 会把 text 置空，原来的 HTML 判断永远失败
+    // ③ 这个接口正是客户端实际依赖的接口，能真正反映「线路是否可用」
+    const res = await httpRequest(`${url}/api/music/config?type=platforms`, { timeout: 6000, headerBase: url });
+    if (!res || res.redirected || res.status !== 200) return Infinity;
+    const j = res.json;
+    if (!j || j.code !== 200) return Infinity;
     return Date.now() - t;
   } catch (_) {
     return Infinity;
   }
 }
 
+let measuring = false;
 async function pickFastestServer() {
-  const list = await Promise.all(SERVER_PRESETS.map(async (p) => ({ p, ms: await measureServer(p.url) })));
+  if (measuring) return null; // 首次测量与 4 秒补测不要并发打两轮
+  measuring = true;
+  let list;
+  try {
+    list = await Promise.all(SERVER_PRESETS.map(async (p) => ({ p, ms: await measureServer(p.url) })));
+  } finally {
+    measuring = false;
+  }
   list.sort((a, b) => a.ms - b.ms);
   const best = list.find((x) => isFinite(x.ms));
   if (!best) return null;
@@ -287,7 +303,13 @@ function readConfig() {
   if (configCache) return configCache;
   try {
     configCache = JSON.parse(fs.readFileSync(configPath(), 'utf8')) || {};
-  } catch (_) {
+  } catch (err) {
+    // 文件不存在是正常的；解析失败说明档案损坏，先留一份 .corrupt 再重置，
+    // 否则下一次写入会直接用空对象覆盖掉卡密与全部设置。
+    if (err && err.code !== 'ENOENT') {
+      try { fs.copyFileSync(configPath(), configPath() + '.corrupt'); } catch (_) {}
+      try { logLine('配置文件损坏，已备份为 config.json.corrupt'); } catch (_) {}
+    }
     configCache = {};
   }
   return configCache;
@@ -295,12 +317,16 @@ function readConfig() {
 
 function writeConfig(patch) {
   const next = Object.assign({}, readConfig(), patch);
-  configCache = next;
   try {
     fs.mkdirSync(path.dirname(configPath()), { recursive: true });
-    fs.writeFileSync(configPath(), JSON.stringify(next, null, 2), 'utf8');
+    const tmp = configPath() + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8');
+    fs.renameSync(tmp, configPath()); // 原子替换，避免写一半断电留下坏档
+    configCache = next;               // 只有落盘成功才更新内存，防止内存/磁盘不一致
   } catch (err) {
     console.error('[config] 写入失败:', err.message);
+    // 写失败时保留旧的内存状态，不要让界面显示一个根本没存下来的值
+    return configCache || next;
   }
   return next;
 }
@@ -340,6 +366,120 @@ function publicServerLabel(url) {
 /* HTTP 请求封装（走 Electron session，自动携带 / 持久化 Cookie）        */
 /* ------------------------------------------------------------------ */
 
+
+
+/** 去掉 IPv6 方括号与末尾的点，统一小写 */
+function normalizeHost(raw) {
+  let h = String(raw || '').toLowerCase();
+  if (h.startsWith('[') && h.endsWith(']')) h = h.slice(1, -1);
+  while (h.endsWith('.')) h = h.slice(0, -1);
+  return h;
+}
+
+/** 私网 / 回环 / 链路本地 / 保留地址（IPv4 + IPv6，含 IPv4-mapped） */
+function hostIsPrivate(raw) {
+  const h = normalizeHost(raw);
+  if (!h) return true;
+  if (h === 'localhost' || h.endsWith('.localhost')) return true;
+  const kind = nodeNet.isIP(h);
+  if (kind === 4) {
+    const p = h.split('.').map(Number);
+    const [a, b] = p;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 198 && (b === 18 || b === 19)) return true;
+    if (a === 192 && b === 0) return true;
+    if (a === 192 && b === 0 && p[2] === 2) return true;
+    if (a === 198 && b === 51 && p[2] === 100) return true;
+    if (a === 203 && b === 0 && p[2] === 113) return true;
+    if (a >= 224) return true; // 组播 / 保留
+    return false;
+  }
+  if (kind === 6) {
+    if (h === '::' || h === '::1') return true;
+    // IPv4-mapped（::ffff:127.0.0.1 / ::ffff:169.254.169.254）一律拒绝；
+    // 这类地址此前会被当成「普通 IPv6」直接放行。
+    const mapped = h.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (mapped) return hostIsPrivate(mapped[1]);
+    if (/^::ffff:[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(h)) return true;
+    if (/^fe[89ab][0-9a-f]?:/.test(h)) return true; // fe80::/10
+    if (/^f[cd][0-9a-f]{2}:/.test(h)) return true;  // fc00::/7
+    if (h.startsWith('64:ff9b:')) return true;      // NAT64
+    if (h.startsWith('2001:db8:')) return true;     // 文档地址
+    return false;
+  }
+  return false;
+}
+
+/**
+ * 外链统一出口：只放行 https，或「当前服务端同主机的 http」（本地开发）；
+ * 拒绝 URL 凭据、localhost/私有网段/链路本地地址，避免被用来打本机服务。
+ */
+function safeOpenExternal(url) {
+  try {
+    const u = new URL(String(url || ''));
+    if (u.username || u.password || hostIsPrivate(u.hostname)) return false;
+    let sameHostHttp = false;
+    if (u.protocol === 'http:') {
+      try { sameHostHttp = u.host === new URL(currentBase()).host; } catch (_) {}
+    }
+    if (u.protocol !== 'https:' && !sameHostHttp) return false;
+    shell.openExternal(u.toString());
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 判断 url 是否属于「当前服务端的 /api/ 路径」。
+ * 必须比 origin 而不是字符串前缀：前缀匹配会让
+ * https://<base>.evil.example/... 也被当成同源，从而把 Referer/Origin/卡密
+ * 注入到攻击者主机。
+ */
+/**
+ * 卡密只允许发往「预设线路」的主机。
+ * 自定义地址 / 被渲染层改写的 serverUrl 一律不带 x-card-key：
+ * 否则一个 XSS 就能把用户卡密送到攻击者服务器。
+ */
+function isTrustedKeyHost(base) {
+  try {
+    const host = new URL(String(base)).host;
+    return SERVER_PRESETS.some((p) => {
+      try { return new URL(p.url).host === host; } catch (_) { return false; }
+    });
+  } catch (_) {
+    return false;
+  }
+}
+
+function isSameApiUrl(url, base) {
+  try {
+    const u = new URL(String(url));
+    const b = new URL(String(base));
+    // 自定义地址可能带路径前缀（https://example.com/hyw），请求路径是 /hyw/api/...
+    const prefix = b.pathname.replace(/\/+$/, '');
+    return u.origin === b.origin && u.pathname.startsWith(prefix + '/api/');
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * 下载重定向的目标校验：只允许公网 http(s)。
+ * 服务端 302 的 Location 若不校验就直接跟随，攻击者可以让主进程去读
+ * 169.254.169.254 之类的云元数据或内网服务，并把结果写进文件。
+ */
+function isSafeRemoteUrl(raw) {
+  let u;
+  try { u = new URL(String(raw)); } catch (_) { return false; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  return !hostIsPrivate(u.hostname);
+}
+
 function httpRequest(url, options = {}) {
   const {
     method = 'GET',
@@ -348,6 +488,7 @@ function httpRequest(url, options = {}) {
     ses = session.fromPartition(PARTITION),
     timeout = 20000,
     raw = false,
+    headerBase = '',
   } = options;
 
   /*
@@ -356,16 +497,21 @@ function httpRequest(url, options = {}) {
    * 客户端因此无需任何凭据、无需登录、无需用户填写任何东西即可播放。
    * 用 currentBase() 动态生成，切换自定义服务端后同样生效。
    */
-  const base = currentBase();
+  // 探测其他线路时必须用「被探测的地址」作为鉴权基准，
+  // 否则 currentBase() 仍指向当前线路，别的预设全部 401。
+  const base = headerBase || currentBase();
   const outHeaders = Object.assign({}, headers);
-  if (String(url).indexOf(base) === 0 && String(url).indexOf('/api/') !== -1) {
+  if (isSameApiUrl(url, base)) {
     if (!outHeaders.Referer && !outHeaders.referer) outHeaders.Referer = base + '/music';
     if (!outHeaders.Origin && !outHeaders.origin) outHeaders.Origin = base;
-    // 已验证的卡密随每个请求发送（与官网 x-card-key 行为一致）
-    try {
-      const key = String(readConfig().cardKey || '').trim();
-      if (key && !outHeaders['x-card-key']) outHeaders['x-card-key'] = key;
-    } catch (_) {}
+    // 已验证的卡密随每个请求发送（与官网 x-card-key 行为一致）。
+    // 只发给预设线路：自定义/未知主机拿不到卡密。
+    if (isTrustedKeyHost(base)) {
+      try {
+        const key = String(readConfig().cardKey || '').trim();
+        if (key && !outHeaders['x-card-key']) outHeaders['x-card-key'] = key;
+      } catch (_) {}
+    }
   }
 
   return new Promise((resolve, reject) => {
@@ -389,15 +535,33 @@ function httpRequest(url, options = {}) {
 
     req.on('response', (res) => {
       const chunks = [];
-      res.on('data', (c) => chunks.push(c));
+      // 上限：普通 JSON 8MB，下载 300MB。没有上限时，异常端点会被无限读进内存，
+      // 而且 raw 下载还会额外 toString + JSON.parse，内存翻几倍。
+      const limit = raw ? 300 * 1024 * 1024 : 8 * 1024 * 1024;
+      let size = 0;
+      let aborted = false;
+      res.on('data', (c) => {
+        if (aborted) return;
+        size += c.length;
+        if (size > limit) {
+          aborted = true;
+          clearTimeout(timer);
+          try { req.destroy(); } catch (_) {}
+          reject(new Error(raw ? '下载文件超过 300MB 上限' : '响应体超过 8MB 上限'));
+          return;
+        }
+        chunks.push(c);
+      });
       res.on('end', () => {
+        if (aborted) return;
         clearTimeout(timer);
         const buf = Buffer.concat(chunks);
         let parsed = null;
-        const text = buf.toString('utf8');
-        try { parsed = JSON.parse(text); } catch (_) {}
+        const text = raw ? '' : buf.toString('utf8');
+        if (!raw) { try { parsed = JSON.parse(text); } catch (_) {} }
         resolve({
           status: res.statusCode,
+          url,
           headers: res.headers,
           buffer: raw ? buf : undefined,
           text,
@@ -409,6 +573,8 @@ function httpRequest(url, options = {}) {
 
     req.on('redirect', (status, method, redirectUrl, responseHeaders) => {
       clearTimeout(timer);
+      // redirect:'manual' 下必须自己收尾，否则 ClientRequest 一直挂着
+      try { req.abort(); } catch (_) {}
       resolve({
         status,
         headers: responseHeaders || {},
@@ -447,14 +613,16 @@ async function verifyCardKey(key) {
   if (!k) return { ok: false, error: '请输入卡密' };
   const res = await httpRequest(`${currentBase()}/api/music/card-key/verify`, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    // 显式带上待验证的卡密：否则 httpRequest 会把「已保存的旧卡密」注入 header，
+    // 服务端若优先认 header，就会用 A 的权限验证 B
+    headers: { 'Content-Type': 'application/json', 'x-card-key': k },
     body: JSON.stringify({ key: k }),
     timeout: 30000,
   });
   const j = res.json;
   if (j && j.valid === true) {
     const info = {
-      key: k,
+      // 不存明文 key（config.cardKey 已有），也不回传渲染层
       type: typeof j.type === 'string' ? j.type : 'normal',
       tier: j.tier || (j.type === 'vip' ? 'vip' : 'normal'),
       expireAt: j.expireAt || null,
@@ -464,7 +632,8 @@ async function verifyCardKey(key) {
     };
     writeConfig({ cardKey: k, cardKeyInfo: info });
     logLine('卡密验证通过（' + (info.tier === 'vip' ? 'VIP' : '普通') + '）');
-    return { ok: true, info };
+    // 只回掩码：明文卡密没有跨 IPC 的必要
+    return { ok: true, info: Object.assign({}, info, { masked: maskSecret(k) }) };
   }
   return { ok: false, error: (j && j.message) || '卡密无效或已过期' };
 }
@@ -476,15 +645,29 @@ function clearCardKey() {
 }
 
 /** 读取当前卡密状态（不回传完整卡密到界面，只给脱敏摘要） */
+/** 卡密掩码：短卡密不能按「前3+后3」显示，否则 ≤6 位等于明文 */
+function maskSecret(k) {
+  const v = String(k || '');
+  if (!v) return '';
+  if (v.length <= 8) return '****';
+  return v.slice(0, 3) + '****' + v.slice(-3);
+}
+
 function cardKeyStatus() {
   const c = readConfig();
   const info = c.cardKeyInfo;
   if (!c.cardKey) return { active: false };
+  const expireAt = (info && info.expireAt) || null;
+  // 过期卡密不能再显示「已激活」：以前只展示 expireAt，从不判断
+  const expMs = expireAt ? new Date(expireAt).getTime() : 0;
+  if (expMs && Number.isFinite(expMs) && Date.now() > expMs) {
+    return { active: false, expired: true, masked: maskSecret(c.cardKey), expireAt, tier: (info && info.tier) || 'normal' };
+  }
   return {
     active: true,
-    masked: c.cardKey.slice(0, 3) + '****' + c.cardKey.slice(-3),
+    masked: maskSecret(c.cardKey),
     tier: (info && info.tier) || 'normal',
-    expireAt: (info && info.expireAt) || null,
+    expireAt,
     releaseName: (info && info.releaseName) || null,
   };
 }
@@ -502,6 +685,10 @@ async function adminLogin(username, password) {
   if (!u || !p) return { ok: false, error: '请输入账号和密码' };
   const ses = session.fromPartition(PARTITION);
 
+  // 先清掉旧会话：NextAuth 登录失败时不会清除已有 cookie，
+  // 直接查 /session 会把上一个账号当成「登录成功」返回。
+  try { await ses.clearStorageData({ storages: ['cookies'] }); } catch (_) {}
+
   const csrf = await httpRequest(`${currentBase()}/api/auth/csrf`, { ses, timeout: 20000 });
   const token = csrf.json && csrf.json.csrfToken;
   if (!token) return { ok: false, error: '无法连接服务端，请稍后重试' };
@@ -514,13 +701,20 @@ async function adminLogin(username, password) {
     json: 'true',
   }).toString();
 
-  await httpRequest(`${currentBase()}/api/auth/callback/credentials`, {
+  const post = await httpRequest(`${currentBase()}/api/auth/callback/credentials`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: form,
     ses,
     timeout: 30000,
   });
+  // 失败时 NextAuth 会跳到 /api/auth/error?error=CredentialsSignin
+  // json:true 时 NextAuth 返回 200 + {"url":"...error=CredentialsSignin"}，
+  // 不会走 302，所以两个地方都要看
+  const postUrl = (post && (post.redirectUrl || (post.json && post.json.url))) || '';
+  if (/[?&]error=/.test(String(postUrl))) {
+    return { ok: false, error: '账号或密码错误' };
+  }
 
   const sess = await httpRequest(`${currentBase()}/api/auth/session`, { ses, timeout: 20000 });
   const user = sess.json && sess.json.user;
@@ -603,10 +797,12 @@ async function searchOnce(params, mode) {
   const res = await httpRequest(`${currentBase()}/api/music/search?${q.toString()}`, { timeout: 30000 });
   const j = res.json;
   if (j && j.code === 200) {
+    // 服务端偶发返回 {} 或字符串，直接当数组用会让渲染层 for...of/map 抛错
+    const list = Array.isArray(j.data) ? j.data : [];
     return {
       ok: true,
-      data: j.data || [],
-      total: j.total || (j.data ? j.data.length : 0),
+      data: list,
+      total: j.total || list.length,
       mode: j.mode || mode,
       fallbackSource: j.fallbackSource || null,
     };
@@ -671,7 +867,29 @@ async function dualSearch(params) {
     };
   }
 
-  const data = mergeSearchResults(okOnes);
+  let data = mergeSearchResults(okOnes);
+
+  /*
+   * 补齐缺失音源：实测服务端 platform=all 经常漏平台
+   * （lx 的 all 不给 tx；api 的 all 只回 wy），但单平台搜索大多有结果。
+   * 这里对「结果里没出现过的平台」补发单源请求，保证合并结果覆盖所有音源。
+   */
+  if ((params.platform || 'all') === 'all') {
+    const covered = new Set(data.map((x) => x.platform));
+    const missing = ['wy', 'tx', 'kg', 'kw', 'mg', 'qs'].filter((p) => !covered.has(p));
+    if (missing.length) {
+      const extra = await Promise.all(
+        missing.map((p) =>
+          searchOnce(Object.assign({}, params, { platform: p }), 'api')
+            .then((res) => ({ mode: 'api', res }))
+            .catch(() => null)
+        )
+      );
+      const extraOk = extra.filter((x) => x && x.res && x.res.ok && (x.res.data || []).length);
+      if (extraOk.length) data = mergeSearchResults([...okOnes, ...extraOk]);
+    }
+  }
+
   return {
     ok: true,
     data,
@@ -702,7 +920,9 @@ async function musicSearch(params = {}) {
 /** 取播放地址 */
 async function musicUrl(params = {}) {
   if (readConfig().serverMode === 'local') {
-    const local = await localEngine.url(params);
+    // 把配置里的平台 Cookie 传下去（有 Cookie 才能走高音质接口），
+    // 否则引擎里的 cookies 分支永远拿不到值、等于死代码。
+    const local = await localEngine.url({ ...params, cookies: readConfig().engineCookies || {} });
     if (local && local.ok) return local;
     // BR 自研引擎拿不到（多为平台要求登录态）→ 回落服务端，避免「点了播不了」
     try {
@@ -712,6 +932,7 @@ async function musicUrl(params = {}) {
         quality: params.quality || '320k',
         name: params.name || '',
         singer: params.singer || '',
+        page: 'search',
       });
       const res = await httpRequest(`${currentBase()}/api/music/url?${qs.toString()}`, { timeout: 20000 });
       const j = res.json;
@@ -739,7 +960,7 @@ async function musicUrl(params = {}) {
   const neutral = res.status === 401
     ? '音源暂时不可用，请稍后重试'
     : res.status === 403
-      ? '当前音源不可用，正在尝试其他线路'
+      ? '当前音源不可用，可切换线路或音源后重试'
       : ((j && (j.message || j.error)) || `HTTP ${res.status}`);
 
   return {
@@ -832,29 +1053,49 @@ async function musicDownload(params = {}) {
   // 服务端会把下载请求 302 跳到真实文件地址（CDN）。httpRequest 用 redirect:'manual'，
   // 必须在这里手动跟随，否则会拿到空 body 并误报「HTTP 302」。
   let hops = 0;
+  let currentUrl = `${currentBase()}/api/music/download`;
   while (res && res.redirected && res.redirectUrl && hops < 3) {
     hops += 1;
-    res = await httpRequest(res.redirectUrl, { ses, raw: true, timeout: 180000 });
+    // 跳转目标必须是公网 http(s)，否则拒绝跟随（防 SSRF 读内网/云元数据）
+    // 服务端可能给相对 Location（/files/a.mp3），必须相对「上一跳」解析
+    let nextUrl = res.redirectUrl;
+    try { nextUrl = new URL(res.redirectUrl, res.url || currentUrl).toString(); } catch (_) {}
+    if (!isSafeRemoteUrl(nextUrl)) {
+      return { ok: false, error: '下载地址不安全，已阻止：' + String(res.redirectUrl).slice(0, 120) };
+    }
+    currentUrl = nextUrl;
+    res = await httpRequest(nextUrl, { ses, raw: true, timeout: 180000 });
   }
 
   if (!res || res.status !== 200) {
     let msg = `HTTP ${(res && res.status) || '无响应'}`;
     try {
-      const j = JSON.parse(res.text);
+      // raw 模式下 res.text 恒为空，错误 JSON 在 buffer 里，取前 4KB 解码
+      const text = res.text || (res.buffer ? res.buffer.slice(0, 4096).toString('utf8') : '');
+      const j = JSON.parse(text);
       msg = j.message || j.error || msg;
     } catch (_) {}
     return { ok: false, error: `下载失败：${msg}` };
   }
 
-  const safe = String(params.name || 'audio').replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
+  if (!res.buffer || !res.buffer.length) {
+    return { ok: false, error: '下载失败：服务端返回了空文件' };
+  }
+
+  let safe = String(params.name || 'audio').replace(/[\\/:*?"<>|]/g, '_').slice(0, 120);
+  // CON / PRN / NUL / COM1… 是 Windows 保留设备名，直接保存会失败（或写到设备上）
+  if (/^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i.test(safe.trim())) safe = '_' + safe;
+  // 扩展名来自渲染层，必须白名单化：ext='mp3/../../Desktop/x' 能把保存路径带出目录
+  const ext = String(params.ext || 'mp3').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 5) || 'mp3';
   const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
     title: '保存歌曲',
-    defaultPath: `${safe}.${params.ext || 'mp3'}`,
+    defaultPath: `${safe}.${ext}`,
   });
   if (canceled || !filePath) return { ok: false, canceled: true };
 
   try {
-    fs.writeFileSync(filePath, res.buffer);
+    // 300MB 同步写会卡住主进程（窗口无响应），改异步
+    await fs.promises.writeFile(filePath, res.buffer);
   } catch (err) {
     return { ok: false, error: '写入文件失败：' + err.message };
   }
@@ -933,6 +1174,8 @@ function createWindow() {
         forceQuitNow('关闭时选择直接退出');
         return;
       }
+      // 托盘没建起来时 hide() 会让窗口和托盘都消失（幽灵进程），直接退出
+      if (!trayOk) { forceQuitNow('托盘不可用，直接退出'); return; }
       e.preventDefault();
       minimizeToTray();
       return;
@@ -1159,20 +1402,27 @@ function createWindow() {
     }, 7000);
   }
 
-  // 外链一律用系统浏览器打开
-  mainWindow.webContents.setWindowOpenHandler(({ url }) => {
-    if (/^https?:\/\//i.test(url) && !url.startsWith(currentBase())) {
-      shell.openExternal(url);
-      return { action: 'deny' };
-    }
-    return { action: 'allow' };
-  });
+  // 注意：不要在 mainWindow 上再注册 setWindowOpenHandler。
+  // Electron 每个 webContents 只保留一个 handler，后注册的会覆盖
+  // web-contents-created 里的 deny-all；一旦对同源放行，window.open()
+  // 会开出一个带 preload 桥的真实窗口，等于把 IPC 交给远程页面。
 
   mainWindow.webContents.on('will-navigate', (e, url) => {
-    if (!url.startsWith('file://')) {
-      e.preventDefault();
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+    const u = String(url || '');
+    if (u.startsWith('file://')) {
+      // 只允许应用自身的 index.html：任意 file:// 页面会带着 preload 桥加载，
+      // 等于把 window.hyw 交给本地任意 HTML。
+      let same = false;
+      try {
+        const p = decodeURIComponent(new URL(u).pathname).replace(/^\//, '');
+        same = path.resolve(p) === path.resolve(path.join(__dirname, 'src/index.html'));
+      } catch (_) { same = false; }
+      if (!same) e.preventDefault();
+      return;
     }
+    e.preventDefault();
+    // 统一走 safeOpenExternal：http、私网、带凭据的链接一律不拉起浏览器
+    safeOpenExternal(u);
   });
 
   mainWindow.on('closed', () => {
@@ -1208,13 +1458,14 @@ let tray = null;
 let isQuitting = false;
 let windowHidden = false;
 
+let trayOk = true;
 function createTray() {
   if (tray) return;
   try {
     const png = path.join(__dirname, 'src', 'assets', 'logo-32.png');
     let img = nativeImage.createFromPath(png);
     if (img.isEmpty()) img = nativeImage.createFromPath(path.join(__dirname, 'build', 'icon.ico'));
-    if (img.isEmpty()) return;
+    if (img.isEmpty()) { trayOk = false; return; }
 
     tray = new Tray(img.resize({ width: 16, height: 16 }));
     tray.setToolTip('HYWmusic 何意味音乐');
@@ -1233,8 +1484,11 @@ function createTray() {
     );
     tray.on('click', () => showMainWindow());
     tray.on('double-click', () => showMainWindow());
+    trayOk = true;
     logLine('托盘已创建');
   } catch (err) {
+    // 构造失败必须落 trayOk=false，否则关窗时 hide() 会变成「窗口和托盘都没了」
+    trayOk = false;
     logLine('创建托盘失败：' + err.message);
   }
 }
@@ -1273,6 +1527,8 @@ function notifyVisibility(hidden) {
 function minimizeToTray() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (!tray) createTray();
+  // 托盘真的建不起来时不能再 hide()：窗口消失 + 没有托盘图标 = 幽灵进程
+  if (!tray) { forceQuitNow('托盘不可用，直接退出'); return; }
   mainWindow.hide();
   notifyVisibility(true);
   logLine('已最小化到托盘');
@@ -1305,6 +1561,9 @@ async function askCloseAction() {
   if (action === 'quit') {
     isQuitting = true;
     app.quit();
+  } else if (!trayOk && !tray) {
+    // 托盘没建起来还去 hide()，用户会找不到窗口（只剩后台进程）
+    forceQuitNow('托盘不可用，直接退出');
   } else {
     minimizeToTray();
   }
@@ -1314,27 +1573,83 @@ async function askCloseAction() {
 /* IPC                                                                 */
 /* ------------------------------------------------------------------ */
 
+/**
+ * IPC 统一错误契约：httpRequest 会因超时/网络错误 reject，如果 handler 直接返回
+ * 业务 Promise，异常会以「未处理 rejection」逃到渲染层，UI 既没提示也没兜底。
+ * 这里统一兜成 { ok:false, error }。
+ */
+function safeHandle(fn) {
+  return async (...args) => {
+    try {
+      return await fn(...args);
+    } catch (err) {
+      const msg = String((err && err.message) || err || '未知错误');
+      logLine('IPC 失败：' + msg);
+      return { ok: false, error: msg };
+    }
+  };
+}
+/** 参数归一：IPC 传 null 时默认值不生效，params.engine 会抛 TypeError */
+function asObj(v) { return v && typeof v === 'object' ? v : {}; }
+
 function registerIpc() {
   /* 认证：卡密 / 管理员 */
-  ipcMain.handle('auth:cardKeyVerify', (_e, key) => verifyCardKey(key));
-  ipcMain.handle('auth:cardKeyClear', () => clearCardKey());
-  ipcMain.handle('auth:cardKeyStatus', () => cardKeyStatus());
-  ipcMain.handle('auth:adminLogin', (_e, u, p) => adminLogin(u, p));
-  ipcMain.handle('auth:adminSession', () => adminSession());
-  ipcMain.handle('auth:adminLogout', () => adminLogout());
+  ipcMain.handle('auth:cardKeyVerify', safeHandle((_e, key) => verifyCardKey(key)));
+  ipcMain.handle('auth:cardKeyClear', safeHandle(() => clearCardKey()));
+  ipcMain.handle('auth:cardKeyStatus', safeHandle(() => cardKeyStatus()));
+  ipcMain.handle('auth:adminLogin', safeHandle((_e, u, p) => adminLogin(u, p)));
+  ipcMain.handle('auth:adminSession', safeHandle(() => adminSession()));
+  ipcMain.handle('auth:adminLogout', safeHandle(() => adminLogout()));
 
   /* 音乐接口 */
-  ipcMain.handle('music:search', (_e, params) => musicSearch(params));
-  ipcMain.handle('music:url', (_e, params) => musicUrl(params));
-  ipcMain.handle('music:lyrics', (_e, params) => musicLyrics(params));
-  ipcMain.handle('music:playlist', (_e, params) => playlistParse(params));
-  ipcMain.handle('music:config', () => musicConfig());
-  ipcMain.handle('music:platforms', () => musicPlatforms());
-  ipcMain.handle('music:download', (_e, params) => musicDownload(params));
+  ipcMain.handle('music:search', safeHandle((_e, params) => musicSearch(asObj(params))));
+  ipcMain.handle('music:url', safeHandle((_e, params) => musicUrl(asObj(params))));
+  ipcMain.handle('music:lyrics', safeHandle((_e, params) => musicLyrics(asObj(params))));
+  ipcMain.handle('music:playlist', safeHandle((_e, params) => playlistParse(asObj(params))));
+  ipcMain.handle('music:config', safeHandle(() => musicConfig()));
+  ipcMain.handle('music:platforms', safeHandle(() => musicPlatforms()));
+  ipcMain.handle('music:download', safeHandle((_e, params) => musicDownload(asObj(params))));
 
-  ipcMain.handle('store:get', () => readConfig());
-  ipcMain.handle('store:set', (_e, patch) => writeConfig(patch || {}));
-  ipcMain.handle('store:reset', () => {
+  /*
+   * 只把「界面设置」交给渲染层。配置里还有 serverUrl（真实源站地址）与
+   * cardKey（明文卡密），按项目硬约束 #4 一律不出主进程——需要展示的信息
+   * 走 app:getServer / 卡密状态接口。
+   */
+  const STORE_GET_WHITELIST = [
+    'themePref', 'quality', 'engine', 'playMode', 'volume', 'rate', 'limit',
+    'dlQuality', 'dblPlay', 'lyAlign', 'lyDrag', 'lyScale', 'lySize', 'showQtag',
+    'anim', 'platform', 'closeAction', 'closeAskDisabled', 'preservesPitch',
+  ];
+  /**
+   * 渲染层可写的键：只放界面偏好。
+   * 绝不能包含 serverUrl / serverMode / cardKey / adminUser ——
+   * 否则恶意脚本可把线路改到自己的服务器，把明文卡密送出去（且重启后仍在）。
+   * 线路切换必须走 app:setServer。
+   */
+  // engineCookies 不放进 GET（不把 Cookie 回传渲染层），但必须可写，
+  // 否则自研引擎的高音质路径永远拿不到值（死代码）。
+  const STORE_SET_WHITELIST = STORE_GET_WHITELIST.concat(['engineCookies']);
+  function sanitizeStoreSet(patch) {
+    const out = {};
+    if (!patch || typeof patch !== 'object') return out;
+    STORE_SET_WHITELIST.forEach((k) => {
+      if (Object.prototype.hasOwnProperty.call(patch, k)) out[k] = patch[k];
+    });
+    return out;
+  }
+  /** 只导出界面偏好键：卡密 / 真实地址 / 管理员身份一律不出主进程 */
+  function sanitizeStoreGet(cfg) {
+    const out = {};
+    STORE_GET_WHITELIST.forEach((k) => { if (cfg && k in cfg) out[k] = cfg[k]; });
+    return out;
+  }
+  ipcMain.handle('store:get', () => sanitizeStoreGet(readConfig()));
+  // 注意：writeConfig 返回的是「完整配置」，直接返回会把 cardKey/serverUrl
+  // 一并回传渲染层。这里必须再走一次白名单。
+  ipcMain.handle('store:set', (_e, patch) => sanitizeStoreGet(writeConfig(sanitizeStoreSet(patch))));
+  ipcMain.handle('store:reset', async () => {
+    // 清了 adminUser 但不清 NextAuth cookie，重开设置仍显示「已登录」
+    try { await session.fromPartition(PARTITION).clearStorageData({ storages: ['cookies'] }); } catch (_) {}
     writeConfig({
       themePref: 'auto',
       quality: '320k',
@@ -1343,15 +1658,31 @@ function registerIpc() {
       playMode: 'list',
       volume: 0.8,
       rate: 1,
-      limit: 60,
-      serverUrl: (SERVER_PRESETS.find((p) => p.def) || SERVER_PRESETS[0]).url,
+      // 与设置页下拉（20/30/50）和界面默认值保持一致
+      limit: 30,
+      // 重置回「自动选线」：serverUrl 留空 + serverMode:'auto'，
+      // 与 app:setServer('auto') 的表达方式一致（isAutoMode 只看 serverUrl）
+      serverUrl: '',
+      serverMode: 'auto',
       cardKey: '',
       cardKeyInfo: null,
       adminUser: '',
+      engineCookies: {},
       closeAction: 'tray',
       closeAskDisabled: false,
+      // 这 9 个也在设置白名单里，不重置会「重置完还是旧值」
+      dlQuality: '320k',
+      dblPlay: true,
+      lyAlign: 'center',
+      lyDrag: true,
+      lyScale: 1,
+      lySize: 17,
+      showQtag: true,
+      anim: true,
+      preservesPitch: true,
     });
-    return readConfig();
+    // 不返回完整配置：走 GET 白名单，避免把卡密 / 真实源站 IP 回传渲染层
+    return sanitizeStoreGet(readConfig());
   });
 
   /* 服务端地址（对外只给展示别名，真实地址不出主进程） */
@@ -1381,9 +1712,10 @@ function registerIpc() {
     //       字符串 = 自定义地址（仅"自定义地址…"这一条路径会传真实 URL）。
     let u;
     if (target === 'local') {
-      writeConfig({ serverMode: 'local' });
-      logLine('已切换到本地引擎（Beta）');
-      return { ok: true, label: '本地（Beta）', local: true };
+      // 本地（Beta）音源暂停开放：入口已隐藏，这里再兜一层，
+      // 避免旧配置或渲染层直接调用重新打开。代码保留，后续可恢复。
+      writeConfig({ serverMode: 'auto' });
+      return { ok: false, error: '本地音源暂不可用' };
     }
     if (target === 'auto') {
       writeConfig({ serverUrl: '', serverMode: 'auto' });
@@ -1393,6 +1725,9 @@ function registerIpc() {
     }
     if (typeof target === 'number' && SERVER_PRESETS[target]) {
       u = SERVER_PRESETS[target].url;
+    } else if (typeof target === 'number') {
+      // 越界下标（如 setServer(5)）不能拼成 https://5，回落到当前线路
+      u = currentBase();
     } else {
       u = String(target || '').trim();
       if (!u || u === 'auto') {
@@ -1401,22 +1736,40 @@ function registerIpc() {
       if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
     }
     u = u.replace(/\/+$/, '');
-    writeConfig({ serverUrl: u });
+    // 必须清掉 serverMode，否则从「本地（Beta）」切过来后主进程仍走自研引擎
+    writeConfig({ serverUrl: u, serverMode: 'server' });
     // 日志同样不写真实地址，避免日志文件泄露
     logLine('服务端地址已切换为 ' + publicServerLabel(u));
-    return { ok: true, label: publicServerLabel(u), url: u };
+    // 不返回真实地址：渲染层只需要别名，避免地址跨过 IPC 边界
+    return { ok: true, label: publicServerLabel(u) };
   });
   ipcMain.handle('app:testServer', async (_e, target) => {
     let u;
     if (typeof target === 'number' && SERVER_PRESETS[target]) u = SERVER_PRESETS[target].url;
-    else {
+    else if (typeof target === 'number') {
+      // 自定义线路时渲染层持有的 serverIdx 是 -1，不能拼成 https://-1
+      u = currentBase();
+    } else {
       u = String(target || '').trim();
       if (!u) u = currentBase();
       if (!/^https?:\/\//i.test(u)) u = 'https://' + u;
     }
     u = u.replace(/\/+$/, '');
+    // 只允许测试「预设线路」或「已保存的当前线路」：
+    // 否则渲染层可以拿 hyw.testServer('https://attacker.example') 把请求打到任意主机。
+    let tsHost = '';
+    try { tsHost = new URL(u).host; } catch (_) { tsHost = ''; }
+    let tsAllowed = false;
+    try { tsAllowed = tsHost === new URL(currentBase()).host; } catch (_) {}
+    if (!tsAllowed) {
+      tsAllowed = SERVER_PRESETS.some((p) => {
+        try { return new URL(p.url).host === tsHost; } catch (_) { return false; }
+      });
+    }
+    if (!tsAllowed) return { ok: false, error: '只允许测试已保存的线路或预设线路' };
     try {
-      const res = await httpRequest(u + '/api/music/config?type=all', { timeout: 15000 });
+      // type=all 需要更高权限（实测 401）；测试连接改用公开的 type=platforms
+      const res = await httpRequest(u + '/api/music/config?type=platforms', { timeout: 15000, headerBase: u });
       const label = publicServerLabel(u);
       if (res.json && res.json.code === 200) return { ok: true, label };
       return { ok: false, label, error: `HTTP ${res.status}` };
@@ -1425,16 +1778,12 @@ function registerIpc() {
     }
   });
 
-  ipcMain.handle('app:openExternal', (_e, url) => {
-    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-    return true;
-  });
+  ipcMain.handle('app:openExternal', (_e, url) => ({ ok: safeOpenExternal(url) }));
 
   // 打开官网：地址在主进程侧拼接，渲染层不持有真实 IP
   ipcMain.handle('app:openSite', () => {
     const url = currentBase();
-    if (/^https?:\/\//i.test(url)) shell.openExternal(url);
-    return { ok: true };
+    return { ok: safeOpenExternal(url) };
   });
 
   // 进程级资源指标（诊断用：看清内存分布在主进程/GPU/渲染/utility）
@@ -1468,8 +1817,10 @@ function registerIpc() {
     const c = readConfig();
     return { action: c.closeAction || 'tray', askDisabled: !!c.closeAskDisabled };
   });
-  ipcMain.handle('app:setClosePrefs', (_e, { action, askDisabled }) => {
-    writeConfig({ closeAction: action, closeAskDisabled: !!askDisabled });
+  ipcMain.handle('app:setClosePrefs', (_e, payload) => {
+    const p = (payload && typeof payload === 'object') ? payload : {};
+    const action = p.action === 'quit' ? 'quit' : 'tray';
+    writeConfig({ closeAction: action, closeAskDisabled: !!p.askDisabled });
     return true;
   });
 
@@ -1538,10 +1889,24 @@ app.on('before-quit', () => {
  * 证书：预设线路可能用纯 IP + 自签名证书部署。
  * 主进程的 httpRequest 已用 rejectUnauthorized:false，但 <audio> 走 Chromium 网络栈，
  * 必须在这里放行，否则备用线路的歌能取到链却播不出声。
- * 只对 SERVER_PRESETS 里的地址放行，其他站点仍严格校验。
+ * 只对「预设线路」或「当前自定义地址」放行，其他站点仍严格校验。
+ * 注意：整个应用只注册这一个 certificate-error 监听——多个监听各自调 callback
+ * 会出现回调冲突，之前在 whenReady 里重复注册过一次，已合并到这里。
  */
 app.on('certificate-error', (event, _wc, url, _err, _cert, callback) => {
-  const ok = SERVER_PRESETS.some((p) => String(url || '').startsWith(p.url.replace(/\/+$/, '')));
+  const value = String(url || '');
+  // 用 host（含端口）精确比对。不能用 startsWith：像
+  // https://103.79.184.97.evil.example/ 或 https://103.79.184.97@evil.example/
+  // 都能通过前缀检查，等于给攻击者放行任意证书。
+  let ok = false;
+  try {
+    const host = new URL(value).host;
+    ok = SERVER_PRESETS.some((p) => {
+      try { return new URL(p.url).host === host; } catch (_) { return false; }
+    }) || host === new URL(currentBase()).host;
+  } catch (_) {
+    ok = false;
+  }
   if (ok) {
     event.preventDefault();
     callback(true);
@@ -1563,23 +1928,28 @@ app.on('will-quit', () => {
 });
 
 app.whenReady().then(() => {
-  // 自动选线：后台测速，不阻塞窗口显示
-  pickFastestServer().catch(() => {});
-  // 站点使用 IP + HTTPS，证书链可能不完整：仅对本站放行
-  app.on('certificate-error', (event, _wc, url, _error, _cert, callback) => {
-    try {
-      if (new URL(url).hostname === new URL(currentBase()).hostname) {
-        event.preventDefault();
-        return callback(true);
-      }
-    } catch (_) { /* 忽略 */ }
-    callback(false);
-  });
+  // 没抢到单实例锁：app.quit() 之后模块仍会继续执行，
+  // 这里必须直接返回，否则第二下双击会闪出一个窗口再退出。
+  if (!gotLock) return;
+  // 本地（Beta）音源暂停开放：旧配置若停在 local，启动时迁回自动选线
+  try {
+    if (String(readConfig().serverMode || '') === 'local') {
+      writeConfig({ serverMode: 'auto' });
+      logLine('本地音源已停用，已迁回自动选线');
+    }
+  } catch (_) {}
+  // 自动选线：后台测速，不阻塞窗口显示。
+  // 补测必须挂在首次测速「结束之后」：首次最长 6s，固定 4s 定时器会撞上
+  // measuring 标志被直接丢弃（且没有第三次）。
+  pickFastestServer()
+    .then((best) => { if (!best && !autoMs) return pickFastestServer(); return null; })
+    .catch(() => {});
+  // certificate-error 统一在文件上方注册一次，此处不再重复注册
 
   // 站外链接一律交给系统浏览器，应用内不开新窗口
   app.on('web-contents-created', (_e, contents) => {
     contents.setWindowOpenHandler(({ url }) => {
-      if (/^https?:\/\//i.test(url)) shell.openExternal(url);
+      safeOpenExternal(url);
       return { action: 'deny' };
     });
   });
@@ -1600,6 +1970,9 @@ app.on('window-all-closed', () => {
   if (isQuitting) app.quit();
 });
 
-nativeTheme.on('updated', () => {
-  updateTitlebarOverlay(nativeTheme.shouldUseDarkColors ? 'dark' : 'light');
-});
+/*
+ * 不再监听 nativeTheme 'updated' 直接改标题栏：
+ * 固定主题（非 auto）下系统亮暗变化不该改动窗口配色；auto 模式下渲染层的
+ * matchMedia 监听会重新 applyTheme 并通过 app:theme 发来准确的 --bg，
+ * 这里再调一次只会覆盖成通用深浅色。
+ */

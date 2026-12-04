@@ -20,6 +20,58 @@
 
 const https = require('https');
 const http = require('http');
+
+/**
+ * 把「单引号 JSON」转成合法 JSON。
+ * 关键点：字符串内的撇号（Don't）不能当分隔符。
+ * 判定规则：单引号后面紧跟 , } ] : 或字符串结尾 → 闭合；否则视为内容。
+ */
+function singleQuotedToJson(text) {
+  const src = String(text || '');
+  let out = '';
+  let inStr = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (!inStr) {
+      if (ch === "'") { inStr = true; out += '"'; continue; }
+      // 未加引号的键：abslist:{...} / id:1 → 补成 "abslist" / "id"
+      if (/[A-Za-z_$]/.test(ch)) {
+        let j = i;
+        while (j < src.length && /[A-Za-z0-9_$]/.test(src[j])) j++;
+        const word = src.slice(i, j);
+        let k = j;
+        while (k < src.length && /\s/.test(src[k])) k++;
+        if (src[k] === ':') { out += '"' + word + '"'; i = j - 1; continue; }
+        out += word;
+        i = j - 1;
+        continue;
+      }
+      out += ch;
+      continue;
+    }
+    if (ch === '\\') {
+      const nx = src[i + 1];
+      if (nx === "'" || nx === '"') { out += '\\"'; i++; continue; }
+      out += ch;
+      continue;
+    }
+    if (ch === "'") {
+      let j = i + 1;
+      while (j < src.length && /\s/.test(src[j])) j++;
+      const nx = src[j];
+      if (nx === undefined || nx === ',' || nx === '}' || nx === ']' || nx === ':') {
+        inStr = false;
+        out += '"';
+        continue;
+      }
+      out += "'";
+      continue;
+    }
+    if (ch === '"') { out += '\\"'; continue; }
+    out += ch;
+  }
+  return out;
+}
 const { URL } = require('url');
 
 const UA =
@@ -50,7 +102,8 @@ function request(url, opts = {}) {
       u,
       {
         method,
-        rejectUnauthorized: false,
+        // 只访问公开平台的正常 HTTPS；不再全局关闭证书校验
+        rejectUnauthorized: true,
         headers: Object.assign(
           {
             'User-Agent': UA,
@@ -64,7 +117,10 @@ function request(url, opts = {}) {
         // 需要跟随一次 302（网易云外链会跳 CDN）
         if (followRedirect && res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
           res.resume();
-          return resolve(request(res.headers.location, Object.assign({}, opts, { followRedirect: false })));
+          // Location 可能是相对路径，必须相对当前 URL 解析
+          let next = res.headers.location;
+          try { next = new URL(next, u).toString(); } catch (_) {}
+          return resolve(request(next, Object.assign({}, opts, { followRedirect: false })));
         }
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
@@ -210,9 +266,13 @@ async function searchKw(kw, limit) {
   try {
     j = JSON.parse(text);
   } catch (_) {
-    // 单引号 / \u0026 转义修正
+    // 酷我返回的是「单引号 JSON」。不能全局把 ' 换成 " ——
+    // 歌名里的撇号（Don't Stop）会被一起改掉，反而彻底解析失败。
+    // 也不能用 /:\s*'([^']*)'/ 这种正则：同样会在撇号处截断。
+    // 这里做逐字符转换：只有「后面紧跟 , } ] : 或结尾」的单引号才算闭合，
+    // 其余单引号一律当作字符串内容保留。
     try {
-      j = JSON.parse(text.replace(/'/g, '"').replace(/&amp;/g, '&'));
+      j = JSON.parse(singleQuotedToJson(text.replace(/&amp;/g, '&')));
     } catch (_) {
       return [];
     }
@@ -359,4 +419,4 @@ async function url(params = {}) {
 // 实际实现了搜索的平台（用于前端音源条过滤）
 const SUPPORTED = Object.keys(SEARCHERS);
 
-module.exports = { search, url, PLATFORM_META, SUPPORTED };
+module.exports = { search, url, PLATFORM_META, SUPPORTED, _singleQuotedToJson: singleQuotedToJson };

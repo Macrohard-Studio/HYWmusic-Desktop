@@ -35,7 +35,10 @@ contextBridge.exposeInMainWorld('hyw', {
   setClosePrefs: (action, askDisabled) => ipcRenderer.invoke('app:setClosePrefs', { action, askDisabled }),
   minimizeToTray: () => ipcRenderer.invoke('app:minimizeToTray'),
   onVisibility: (cb) => {
-    ipcRenderer.on('app:visibility', (_e, payload) => cb(payload));
+    // 返回取消订阅函数：重复调用不会叠加监听（原来只能加不能减）
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on('app:visibility', handler);
+    return () => { try { ipcRenderer.removeListener('app:visibility', handler); } catch (_) {} };
   },
 
   /* 服务端地址 */

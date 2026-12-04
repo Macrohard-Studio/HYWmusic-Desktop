@@ -111,12 +111,14 @@
       '--border': hsl(c.border),
       '--fg': hsl(c.fg),
       '--muted': hsl(c.muted),
-      '--muted-2': hsl(mix(c.muted, c.bg, 0.35)),
+      // 次要文字也要 ≥4.5:1：原来往背景混 35% 太浅（浅色主题只有 ~3:1）
+      '--muted-2': hsl(mix(c.muted, c.bg, 0.12)),
       '--primary': hsl(c.primary),
       '--primary-fg': hsl(pickFg(c.primary)),
       '--primary-soft': hslA(c.primary, 0.14),
       '--scroll': hsl(mix(c.border, c.bg, 0.15)),
-      '--success': hsl(c.primary),
+      // 成功色必须与主色区分：红色主题下沿用 primary 会让「成功」和「错误」同色
+      '--success': hsl('#2eaf6a'),
       '--warn': hsl('#e8a33d'),
       '--danger': hsl('#e5484d'),
       '--shadow': '0 12px 32px -12px ' + hexA('#000000', 0.45),
@@ -161,11 +163,25 @@
     const { r, g, b } = hexToRgb(hex);
     return `rgba(${r},${g},${b},${a})`;
   }
-  /** 依据背景亮度选择前景色（保证对比度） */
+  /** WCAG 相对亮度（不是感知亮度：0.299/0.587 的公式会把橙绿判成深色） */
+  function relLum({ r, g, b }) {
+    const f = (c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    };
+    return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+  }
+  function contrastRatio(a, b) {
+    const hi = Math.max(a, b);
+    const lo = Math.min(a, b);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+  /** 依据对比度选前景色：黑白里谁对比高用谁 */
   function pickFg(hex) {
-    const { r, g, b } = hexToRgb(hex);
-    const lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-    return lum > 0.62 ? '#101418' : '#ffffff';
+    const L = relLum(hexToRgb(hex));
+    const cWhite = contrastRatio(1, L);
+    const cDark = contrastRatio(L, relLum({ r: 16, g: 20, b: 24 })); // #101418
+    return cDark >= cWhite ? '#101418' : '#ffffff';
   }
 
   const systemDark = () => window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
@@ -198,7 +214,8 @@
 
   /** 解析「跟随系统」到具体主题 id */
   function resolveId(pref) {
-    if (pref === 'auto' || !pref) {
+    // 无效 id（旧配置 / 手改配置文件）跟随系统，而不是落到 THEMES[1] 的绿色
+    if (!pref || pref === 'auto' || !THEMES.some((t) => t.id === pref)) {
       const t = byId('auto');
       return systemDark() ? t.dark : t.light;
     }

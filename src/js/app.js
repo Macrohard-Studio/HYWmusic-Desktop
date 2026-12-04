@@ -9,9 +9,37 @@
   const $$ = (s, r) => Array.from((r || document).querySelectorAll(s));
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  let storageWarned = false;
   const LS = {
-    get(k, d) { try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (_) { return d; } },
-    set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (_) {} },
+    get(k, d) {
+      try {
+        const v = localStorage.getItem(k);
+        if (!v) return d;
+        const parsed = JSON.parse(v);
+        // 期望数组的键必须拿到数组：{}、null、[null] 会让后面的 .some/.length 抛错，
+        // boot 又没有 catch，整页白屏。这里直接回退到默认值。
+        if (Array.isArray(d)) {
+          if (!Array.isArray(parsed)) return d;
+          return parsed.filter((x) => x && typeof x === 'object');
+        }
+        return parsed == null ? d : parsed;
+      } catch (_) {
+        return d;
+      }
+    },
+    set(k, v) {
+      try {
+        localStorage.setItem(k, JSON.stringify(v));
+        return true;
+      } catch (err) {
+        // 配额满了以前是静默失败：界面显示已保存，重载后全丢
+        if (!storageWarned) {
+          storageWarned = true;
+          try { setTimeout(() => toast('本地存储已满，部分数据可能无法保存', 'err'), 0); } catch (_) {}
+        }
+        return false;
+      }
+    },
   };
 
   const S = {
@@ -31,16 +59,22 @@
     later: LS.get('hyw-later', []),
     playlists: LS.get('hyw-playlists', []),
     downloads: LS.get('hyw-downloads', []),
-    localFiles: [],
+    // 只持久化元数据（name/size/songId）；File 对象无法序列化，重启后需重新导入
+    localFiles: LS.get('hyw-local', []).map((x) => ({
+      name: x.name || '', size: x.size || '', songId: x.songId || ('local:' + (x.name || '')),
+      platform: 'local', local: true, missing: true,
+    })),
     currentPlaylist: null,
     lyricsOpen: false,
     lyrics: [],
     lyricIndex: -1,
     showQueue: false,
+    // 歌词默认允许点击/拖拽跳转（原来 undefined 被当成关闭，新装用户点歌词没反应）
+    lyDrag: true,
     showVolume: false,
     detailOpen: false,
     selected: new Set(),
-    version: '2.0.0-beta2',
+    version: '2.0.0-rc1',
     baseUrl: '',
     // 只保留展示别名，渲染进程内不落地真实服务端地址
     serverLabel: '',
@@ -52,6 +86,7 @@
     serverPresets: [],
     baseLabel: '',
     qMenuOpen: false,
+    eMenuOpen: false,
     sMenuOpen: false,
     cardKey: { active: false },
     admin: { loggedIn: false, user: null },
@@ -61,6 +96,7 @@
 
   /* 拖动状态：全局只注册一次 mousemove / mouseup，避免每次重渲染都泄漏监听器 */
   let dragKind = null;   // 'prog' | 'vol' | null
+  let volSaveTimer = 0;  // 音量落盘防抖：拖动时每帧 writeFileSync 会抖磁盘
   let deviceSeq = 0;     // 设备列表异步竞态保护
   let songMenuCloser = null;  // 歌曲菜单的全局关闭监听（保证只存在一个）
 
@@ -112,7 +148,8 @@
   const SEARCH_CACHE_MAX = 24;
 
   /** 非原唱 / 低价值版本标记（命中则大幅降权） */
-  const NOISE_RE = /(翻唱|cover|伴奏|纯音乐|钢琴|吉他|dj版|remix|抖音|女声|男声|童声|深情|治愈|片段|铃声|清唱|live|现场|节目|动画|器乐|八音盒|karaoke|instrumental|慢速|加速|降调|升调|串烧|合集|原唱|demo|试听)/i;
+  // 注意：「原唱」是正版标记，不能当噪音；live 必须带词边界，否则 Alive/Olive 会被误伤
+  const NOISE_RE = /(翻唱|cover|伴奏|纯音乐|钢琴|吉他|dj版|remix|抖音|女声|男声|童声|深情|治愈|片段|铃声|清唱|\blive\b|现场|节目|动画|器乐|八音盒|karaoke|instrumental|慢速|加速|降调|升调|串烧|合集|demo|试听)/i;
 
   /** 去掉括号内容并归一化，用于判断「标题是否就是这首歌本身」 */
   function normTitle(str) {
@@ -172,7 +209,7 @@
      点下去播不了。这里在搜索出结果后，后台并发探测前若干首能否取链，
      把确认播不了的移到列表末尾——不阻塞首屏，也不影响原唱/音质的排序优先级。
   */
-  const probeCache = new Map();   // `${platform}:${songId}` -> { ok, quality, t }
+  const probeCache = new Map();   // `${platform}:${songId}|${quality}|${line}` -> { ok, quality, t }
   const PROBE_TTL = 10 * 60 * 1000;
   const PROBE_COUNT = 12;         // 每平台轮询取 2 条（6 源 ≈ 12 首），保证每个音源都参与
   const PROBE_CONCURRENCY = 6;    // 同时最多 6 个请求
@@ -180,20 +217,38 @@
 
   let searchToken = 0;            // 防止旧搜索的检测结果覆盖新搜索
 
+  /** 作废在途搜索并复位界面状态（切线路 / 音源回落时用） */
+  function invalidateSearch() {
+    searchToken++;
+    S.loading = false;
+    S.partial = false;
+    S.error = '';
+    S.results = [];
+    S.resultMeta = '';
+  }
+
   /** 音质等级（数值越大越高） */
   function qualityRank(q) {
-    const m = { '128k': 1, '320k': 2, 'flac': 3, 'flac24bit': 4, 'flac32bit': 5, hires: 6, atmos: 6, master: 7 };
+    // 键要覆盖「界面 id」与「服务端实际值」两套写法
+    const m = { '128k': 1, '320k': 2, 'flac': 3, flac16bit: 3, 'flac24bit': 4, 'flac32bit': 5, hires: 6, atmos: 6, master: 7 };
     return m[String(q || '').toLowerCase()] || 0;
   }
 
   /** 探测单首是否可播（带缓存 + 超时） */
   async function probeSong(song) {
-    const key = `${song.platform}:${song.songId}`;
+    // 缓存键带上音质与线路：切换后不应复用旧线路的探测结论
+    const line = S.serverLocal ? 'local' : (S.serverAuto ? 'auto' : String(S.serverIdx));
+    const key = `${song.platform}:${song.songId}|${S.quality}|${line}`;
     const hit = probeCache.get(key);
-    if (hit && Date.now() - hit.t < PROBE_TTL) return hit;
+    if (hit) {
+      if (Date.now() - hit.t < PROBE_TTL) return hit;
+      probeCache.delete(key); // 过期即删，不能只跳过（否则 Map 只增不减）
+    }
 
     let out;
     try {
+      // 超时定时器要在请求返回后清掉，否则每次探测都留一个空转的 timer
+      let probeTimer = null;
       const res = await Promise.race([
         API.playUrl({
           platform: song.platform,
@@ -202,13 +257,18 @@
           name: song.name,
           singer: song.singer,
         }),
-        new Promise((r) => setTimeout(() => r(null), PROBE_TIMEOUT)),
-      ]);
+        new Promise((r) => { probeTimer = setTimeout(() => r(null), PROBE_TIMEOUT); }),
+      ]).finally(() => { if (probeTimer) clearTimeout(probeTimer); });
       out = res && res.ok
         ? { ok: true, quality: (res.data && (res.data.actualQuality || res.data.quality)) || '', t: Date.now() }
         : { ok: false, quality: '', t: Date.now() };
     } catch (_) {
       out = { ok: false, quality: '', t: Date.now() };
+    }
+    if (probeCache.size >= 500) {
+      // 简单 FIFO 淘汰：Map 保持插入顺序，删最早的一条即可
+      const oldest = probeCache.keys().next().value;
+      if (oldest !== undefined) probeCache.delete(oldest);
     }
     probeCache.set(key, out);
     return out;
@@ -294,7 +354,7 @@
   }
 
   /** 后台探测（覆盖所有音源）并重排，不阻塞首屏 */
-  async function probeAndRerank(keyword, token) {
+  async function probeAndRerank(keyword, token, cacheKey) {
     const targets = pickProbeTargets(S.results, PROBE_COUNT);
     if (!targets.length) return;
     const results = await mapLimit(targets, PROBE_CONCURRENCY, (song) => probeSong(song));
@@ -311,6 +371,11 @@
     }
 
     S.results = rerankWithProbe(S.results, keyword);
+    // 把重排后的结果同步回缓存，否则二次搜索命中缓存时又变回探测前的顺序
+    if (cacheKey) {
+      const hit = searchCache.get(cacheKey);
+      if (hit) searchCache.set(cacheKey, { ...hit, data: S.results });
+    }
     renderContent();
     toast(
       dead > 0
@@ -374,6 +439,8 @@
     LS.set('hyw-later', S.later);
     toast('已加入稍后播放', 'ok');
     renderSideCounts();
+    // 正停在「稍后播放」页时列表也要跟着变
+    if (S.view === 'later') renderContent();
   }
 
   const savePlaylists = () => LS.set('hyw-playlists', S.playlists);
@@ -387,7 +454,8 @@
     savePlaylists();
     toast(`已加入「${pl.name}」`, 'ok');
     renderSideCounts();
-    if (S.view === 'playlist') renderContent();
+    // 「我的列表」网格里的卡片也显示歌曲数，加歌后要一起刷新
+    if (S.view === 'playlist' || S.view === 'playlists') renderContent();
   }
 
   function playFrom(list, index) {
@@ -401,13 +469,39 @@
      本地音乐
      ============================================================ */
 
-  async function playLocal(file, list, index) {
+  // File 对象不能进 localStorage（会被序列化成 {}），收藏里只存元数据，
+  // 真正的 File 放在这张表里按 songId 找回。
+  const localFileByKey = new Map();
+  let localBlobUrl = '';
+
+  function resolveLocalFile(item) {
+    if (!item) return null;
+    if (typeof File !== 'undefined' && item instanceof File) return item;
+    if (item.file && typeof File !== 'undefined' && item.file instanceof File) return item.file;
+    const key = item.songId || ('local:' + (item.name || ''));
+    return localFileByKey.get(key) || null;
+  }
+
+  async function playLocal(item, list, index) {
+    const f = resolveLocalFile(item);
+    if (!f) { toast('本地文件已失效，请重新导入后再播放', 'err'); return; }
     try {
-      const url = URL.createObjectURL(file.file || file);
+      const url = URL.createObjectURL(f);
+      // 旧的 Blob URL 不释放会一直占着内存（长列表反复播放会累积）
+      if (localBlobUrl) { try { URL.revokeObjectURL(localBlobUrl); } catch (_) {} }
+      localBlobUrl = url;
+      // 先作废在途取链：否则上一首 load() 的 await 返回后会把本地 src 覆盖掉
+      P.invalidatePending();
+      // 队列同步：只设 current 不设队列的话，「下一首」会跳回旧的在线搜索队列。
+      // 从 next()/prev() 进来时队列已经是它了（list 为空），不要再重置。
+      if (Array.isArray(list) && list.length) {
+        P.setQueue(list, typeof index === 'number' && index >= 0 ? index : 0, false);
+      }
+      const sid = (item && item.songId) || ('local:' + (f.name || ''));
       P.state.current = {
-        songId: 'local:' + (file.name || ''),
+        songId: sid,
         platform: 'local',
-        name: (file.name || '').replace(/\.[^.]+$/, ''),
+        name: ((item && item.name) || f.name || '').replace(/\.[^.]+$/, ''),
         singer: '本地音乐',
         duration: 0,
         local: true,
@@ -442,6 +536,9 @@
     `;
     renderContent();
     renderPlayerBar();
+    // render() 会重建 #lyrics-body（空的），不补渲染的话歌词面板会变成空白。
+    // 无歌词时也要渲染，否则只剩一个空盒子（连「暂无歌词」都看不到）。
+    if (S.lyricsOpen) renderLyrics();
     if (S.detailOpen) renderDetail();
     // 浮层统一挂到 body（每次先删旧的），避免与 #app 内重复生成同 ID 元素
     if (S.showQueue) mountQueuePanel(); else { const q = $('#qpanel'); if (q) q.remove(); }
@@ -461,7 +558,7 @@
   ];
   const NAV_BOTTOM = [
     { id: 'trial', label: '试听列表', icon: 'clock' },
-    { id: 'favorites', label: '我的收藏', icon: 'heart' },
+    { id: 'fav-lib', label: '我的收藏', icon: 'heart' },
     { id: 'later', label: '稍后播放', icon: 'queue' },
     { id: 'history', label: '历史记录', icon: 'grip' },
   ];
@@ -529,7 +626,7 @@
   }
 
   function badgeOf(id) {
-    const n = { trial: S.history.length, history: S.history.length, favorites: S.favorites.length, later: S.later.length, downloads: S.downloads.length }[id];
+    const n = { trial: S.history.length, history: S.history.length, favorites: S.favorites.length, 'fav-lib': S.favorites.length, later: S.later.length, downloads: S.downloads.length }[id];
     return n ? `<em>${n}</em>` : '';
   }
 
@@ -543,13 +640,19 @@
           <button class="search__go" data-act="do-search">搜索</button>
         </div>
         <div class="topbar__filters">
-          <label class="pick pick--sm" title="搜索引擎">
-            <select id="sel-engine" title="${S.serverLocal ? '本地模式：BR 自研引擎（内置，本机直连音源）' : 'HYWmusic 线路：LX + 聚合双引擎同时搜索'}">
-              ${S.serverLocal
-                ? `<option value="local" selected>BR 自研</option>`
-                : `<option value="default" selected>双引擎</option>`}
-            </select>
-          </label>
+          <div class="drop" id="edrop">
+            <button class="pick pick--btn" data-act="engine-menu" title="搜索引擎">
+              <b class="pick__val">双引擎</b>
+              ${icon('chevronDown', 14)}
+            </button>
+            ${S.eMenuOpen ? `<div class="dmenu">
+              <button class="dmenu__i on" data-epick="default">
+                <span class="dmenu__ico">${icon('zap', 14)}</span>
+                <span class="dmenu__t"><b>双引擎</b><small>LX + 聚合并发，合并去重</small></span>
+                ${icon('check', 14)}
+              </button>
+            </div>` : ''}
+          </div>
 
           <div class="drop" id="qdrop">
             <button class="pick pick--btn" data-act="quality-menu" title="优先播放的音质（如果可用）">
@@ -571,20 +674,28 @@
               <b class="pick__val">${esc(serverLabel())}</b>
               ${icon('chevronDown', 14)}
             </button>
-            ${S.sMenuOpen ? `<div class="dmenu dmenu--wide">
+            ${S.sMenuOpen ? `<div class="dmenu">
               <button class="dmenu__i${S.serverAuto && !S.serverLocal ? ' on' : ''}" data-spick="auto">
+                <span class="dmenu__ico">${icon('sparkles', 14)}</span>
                 <span class="dmenu__t"><b>HYWmusic（自动）</b><small>${esc(S.serverAuto && !S.serverLocal ? (S.serverFull || '已自动选择最快线路') : '自动选择响应最快的线路')}</small></span>
                 ${S.serverAuto && !S.serverLocal ? icon('check', 14) : ''}
               </button>
-              <button class="dmenu__i${S.serverLocal ? ' on' : ''}" data-spick="local">
-                <span class="dmenu__t"><b>本地（Beta）</b><small>BR 自研引擎 · 内置在本机，直连音源，不经过服务器</small></span>
-                ${S.serverLocal ? icon('check', 14) : ''}
-              </button>
+              ${(S.serverPresets || []).map((p, i) => {
+                const on = !S.serverAuto && !S.serverLocal && S.serverIdx === i;
+                return `
+              <button class="dmenu__i${on ? ' on' : ''}" data-spick="${i}">
+                <span class="dmenu__ico">${icon('server', 14)}</span>
+                <span class="dmenu__t"><b>${esc(p.name || ('线路 ' + (i + 1)))}</b><small>${esc(p.label || '预置线路')}</small></span>
+                ${on ? icon('check', 14) : ''}
+              </button>`;
+              }).join('')}
               <div class="dmenu__sep"></div>
               <button class="dmenu__i" data-act="server-custom">
+                <span class="dmenu__ico">${icon('externalLink', 14)}</span>
                 <span class="dmenu__t"><b>自定义地址…</b><small>手动填写 API 地址</small></span>
               </button>
               <button class="dmenu__i" data-act="server-test">
+                <span class="dmenu__ico">${icon('refresh', 14)}</span>
                 <span class="dmenu__t"><b>测试连接</b><small>检测当前线路是否可用</small></span>
               </button>
             </div>` : ''}
@@ -598,15 +709,21 @@
      内容区
      ============================================================ */
 
+  // 记录上一次渲染的视图：同一视图内重绘要保住滚动位置
+  // （否则后台探测重排一次，用户正在看的位置就被弹回顶部）
+  let lastRenderedView = '';
+
   function renderContent() {
     const c = $('#content');
     if (!c) return;
+    const keepScroll = S.view === lastRenderedView ? c.scrollTop : 0;
     const V = {
       search: viewSearch,
       rank: viewRank,
       library: viewLibrary,
       playlists: viewPlaylists,
       favorites: () => viewList('我的收藏', 'heart', S.favorites, '还没有收藏的歌曲'),
+      'fav-lib': () => viewList('我的收藏', 'heart', S.favorites, '还没有收藏的歌曲'),
       downloads: viewDownloads,
       local: viewLocal,
       trial: () => viewList('试听列表', 'clock', S.history, '还没有试听记录，去搜索一首歌吧'),
@@ -618,6 +735,9 @@
     c.innerHTML = (V[S.view] || viewSearch)();
     bindContent();
     updateActiveRows();
+    // 同一视图内保留滚动位置；切换视图时回到顶部
+    if (keepScroll) c.scrollTop = keepScroll;
+    lastRenderedView = S.view;
   }
 
   /** 音源切换条（全部 / 网易云 / QQ音乐 / 酷狗 / 酷我 / 咪咕 / 汽水） */
@@ -655,8 +775,21 @@
         });
       });
       S.platformList = list;
-      // 当前选中的音源如果不在新列表里，回落到「全部」
-      if (!list.some((p) => p.id === S.platform)) S.platform = 'all';
+      // 当前选中的音源如果不在新列表里，回落到「全部」。
+      // 同时必须清掉旧结果：否则音源条显示「全部」，列表却还是上一个音源的内容。
+      if (!list.some((p) => p.id === S.platform)) {
+        S.platform = 'all';
+        if (S.view === 'search') {
+          // 作废在途搜索：否则旧 token 的响应回来会把刚清空的列表又填上旧音源内容
+          searchToken++;
+          S.results = [];
+          S.partial = false;
+          S.error = '';
+          S.loading = false; // 被作废的搜索不会再复位 loading，否则永久转圈
+          // 回落后要落盘，否则重启又回到失效音源，重复触发一次回落
+          API.storeSet({ platform: 'all' });
+        }
+      }
       render();
     } catch (_) {}
   }
@@ -767,7 +900,7 @@
       <input type="file" id="local-input" accept="audio/*" multiple hidden/>
       ${S.localFiles.length
         ? `<div class="rows">${S.localFiles.map((f, i) => `
-            <div class="row localrow${isCurrent({ songId: 'local:' + f.name, platform: 'local' }) ? ' playing' : ''}" data-idx="${i}">
+            <div class="row localrow" data-idx="${i}" data-key="local:${esc(f.songId || ('local:' + f.name))}">
               <span class="c-idx"><span class="row__no">${i + 1}</span>
                 <button class="row__play" data-act="play-local" data-idx="${i}">${icon('play', 13)}</button></span>
               <span class="c-title"><span class="cover cover--ph">${icon('music', 15)}</span>
@@ -844,12 +977,12 @@
         <span class="c-title">
           ${cover ? `<img class="cover" src="${esc(thumbUrl(cover, 120))}" loading="lazy" alt="" data-cover="1" decoding="async" referrerpolicy="no-referrer"/>`
                   : `<span class="cover cover--ph">${icon('music', 15)}</span>`}
-          <span class="tt"><b>${esc(s.name || '未知歌曲')}</b>${q ? `<em class="qtag">${esc(q)}</em>` : ''}</span>
+          <span class="tt"><b>${esc(s.name || '未知歌曲')}</b>${q && S.showQtag !== false ? `<em class="qtag">${esc(q)}</em>` : ''}</span>
         </span>
         <span class="c-singer" title="${esc(s.singer || '')}">${esc(s.singer || '未知歌手')}</span>
         <span class="c-album" title="${esc(s.album || '')}">${esc(s.album || '—')}</span>
         <span class="c-plat"><i style="background:${p.color}"></i>${esc(p.name)}</span>
-        <span class="c-q">${qualityBadge(s)}</span>
+        <span class="c-q">${S.showQtag !== false ? qualityBadge(s) : ''}</span>
         <span class="c-time">${fmt(s.duration)}</span>
         <span class="c-act">
           <button class="ico${fav ? ' on' : ''}" data-act="fav" data-idx="${i}" title="${fav ? '取消收藏' : '收藏'}">
@@ -941,7 +1074,7 @@
           <div class="field"><label>歌词字号</label>
             <input id="set-lysize" type="range" min="12" max="30" value="${S.lySize || 17}"/>
             <span class="field__val" id="set-lysize-val">${S.lySize || 17}px</span></div>
-          <div class="field"><label>缩放当前播放行</label>
+          <div class="field"><label>歌词字号缩放</label>
             <div class="seg">
               <button class="seg__b${S.lyScale !== false ? ' on' : ''}" data-lyscale="1">开启</button>
               <button class="seg__b${S.lyScale === false ? ' on' : ''}" data-lyscale="0">关闭</button>
@@ -1020,8 +1153,7 @@
         ['空格', '播放 / 暂停'], ['Ctrl + ← / →', '上一曲 / 下一曲'],
         ['Ctrl + ↑ / ↓', '音量加 / 减'], ['Ctrl + F', '聚焦搜索框'],
         ['Ctrl + L', '显示 / 隐藏歌词面板'], ['Ctrl + Shift + P', '切换播放模式'],
-        ['Ctrl + D', '下载当前歌曲'], ['Ctrl + A', '全选当前列表'],
-        ['Delete', '从列表移除选中'], ['F11', '切换全屏'], ['Esc', '退出全屏 / 关闭弹层'],
+        ['Ctrl + D', '下载当前歌曲'], ['F11', '切换全屏'], ['Esc', '退出全屏 / 关闭弹层'],
         ['Backspace', '列表详情返回'], ['Ctrl + Enter', '搜索并立即播放'],
       ];
       return `
@@ -1164,7 +1296,7 @@
             <span>版本 v${esc(S.version)}</span>
             <span>音源服务：${esc(S.baseLabel || '默认线路')}</span>
             <span>内置音源：酷我 · 酷狗 · QQ音乐 · 网易云 · 咪咕 · 汽水</span>
-            <span>音质档位：128k / 320k / FLAC 16·24·32bit / Hi-Res / 母带</span>
+            <span>音质档位：128k / 320k / FLAC / Hi-Res / 母带</span>
           </div>
         </div>
         <div class="about__links">
@@ -1205,7 +1337,7 @@
           </div>
           <div class="pbar__prog">
             <span id="pb-cur">0:00</span>
-            <div class="prog" id="pb-prog"><div class="prog__buf" id="pb-buf"></div><div class="prog__bar" id="pb-bar"></div></div>
+            <div class="prog" id="pb-prog" tabindex="0" role="slider" aria-label="播放进度" aria-valuemin="0"><div class="prog__buf" id="pb-buf"></div><div class="prog__bar" id="pb-bar"></div></div>
             <span id="pb-dur">0:00</span>
           </div>
         </div>
@@ -1247,7 +1379,7 @@
           <button class="vpanel__mute" data-act="mute" title="静音 / 取消静音">
             ${icon(P.state.muted ? 'volumeMute' : 'volume', 20)}
           </button>
-          <div class="vpanel__slider" id="vp-slider">
+          <div class="vpanel__slider" id="vp-slider" tabindex="0" role="slider" aria-label="音量" aria-valuemin="0" aria-valuemax="100">
             <div class="vpanel__fill" id="vp-fill" style="width:${Math.round((P.state.muted ? 0 : P.state.volume) * 100)}%"></div>
             <div class="vpanel__knob" id="vp-knob" style="left:${Math.round((P.state.muted ? 0 : P.state.volume) * 100)}%"></div>
           </div>
@@ -1270,7 +1402,22 @@
 
     // 滑块拖动（mousemove/mouseup 由 bindGlobalDrag 统一处理）
     const slider = $('#vp-slider');
-    if (slider) {
+    if (slider && !slider.dataset.bound) {
+      // 面板会跨 render 复用，重复绑定会让一次拖动触发多次 setVolumeAt
+      slider.dataset.bound = '1';
+      slider.addEventListener('keydown', (e) => {
+        const step = 0.05;
+        let v = P.state.volume;
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') v -= step;
+        else if (e.key === 'ArrowRight' || e.key === 'ArrowUp') v += step;
+        else if (e.key === 'Home') v = 0;
+        else if (e.key === 'End') v = 1;
+        else return;
+        e.preventDefault();
+        P.setVolume(Math.max(0, Math.min(1, v)));
+        API.storeSet({ volume: P.state.volume });
+        syncVolumeUI();
+      });
       slider.addEventListener('mousedown', (e) => {
         dragKind = 'vol';
         setVolumeAt(e);
@@ -1294,6 +1441,9 @@
           <span>${esc(d.label)}</span>
           ${d.active ? icon('check', 14) : ''}
         </button>`).join('');
+    }).catch(() => {
+      const box = $('#vp-devices');
+      if (box) box.innerHTML = '<div class="vpanel__empty">设备列表读取失败</div>';
     });
 
     // 面板外点击关闭由 bindGlobalDrag 统一处理，此处不再重复注册
@@ -1342,7 +1492,12 @@
       cv.classList.toggle('spin', P.playing);
     }
     const bg = $('#detail-bg');
-    if (bg) bg.style.backgroundImage = cover ? `url("${cover}")` : 'none';
+    // 封面地址来自服务端数据，直接拼进 CSS 会因引号/括号破坏声明；
+    // encodeURI 后把残余的引号与括号一并编码，避免样式注入。
+    if (bg) {
+      const safe = cover ? encodeURI(cover).replace(/["'()]/g, (ch) => encodeURIComponent(ch)) : '';
+      bg.style.backgroundImage = safe ? `url("${safe}")` : 'none';
+    }
     const n = $('#detail-name');
     if (n) n.textContent = c ? c.name : '未在播放';
     const sg = $('#detail-singer');
@@ -1358,7 +1513,7 @@
       return;
     }
     box.innerHTML = S.lyrics.map((l, i) => `
-      <p class="ly${i === S.lyricIndex ? ' on' : ''}" data-ly="${i}">
+      <p class="ly${i === S.lyricIndex ? ' on' : ''}" data-ly="${i}" tabindex="0">
         <span class="ly__t">${esc(l.text)}</span>
         ${l.trans ? `<span class="ly__tr">${esc(l.trans)}</span>` : ''}
       </p>`).join('');
@@ -1394,7 +1549,7 @@
     if (!P.state.current) { body.innerHTML = '<p class="ly-empty">未在播放</p>'; return; }
     if (!S.lyrics.length) { body.innerHTML = '<p class="ly-empty">暂无歌词</p>'; return; }
     body.innerHTML = S.lyrics.map((l, i) => `
-      <p class="ly${i === S.lyricIndex ? ' on' : ''}" data-ly="${i}">
+      <p class="ly${i === S.lyricIndex ? ' on' : ''}" data-ly="${i}" tabindex="0">
         <span class="ly__t">${esc(l.text)}</span>
         ${l.trans ? `<span class="ly__tr">${esc(l.trans)}</span>` : ''}
       </p>`).join('');
@@ -1480,7 +1635,7 @@
   }
 
   function renderSideCounts() {
-    const counts = { trial: S.history.length, history: S.history.length, favorites: S.favorites.length, later: S.later.length, downloads: S.downloads.length };
+    const counts = { trial: S.history.length, history: S.history.length, favorites: S.favorites.length, 'fav-lib': S.favorites.length, later: S.later.length, downloads: S.downloads.length };
     $$('.side__item[data-view]').forEach((b) => {
       const v = b.dataset.view;
       if (!(v in counts)) return;
@@ -1488,6 +1643,16 @@
       if (counts[v]) {
         if (em) em.textContent = counts[v];
         else b.insertAdjacentHTML('beforeend', `<em>${counts[v]}</em>`);
+      } else if (em) em.remove();
+    });
+    // 歌单条目也要显示歌曲数：以前只更新 [data-view]，加歌后侧栏歌单计数不动
+    $$('.side__item[data-pl]').forEach((b) => {
+      const pl = S.playlists.find((x) => x.id === b.dataset.pl);
+      const n = pl ? pl.songs.length : 0;
+      const em = b.querySelector('em');
+      if (n) {
+        if (em) em.textContent = n;
+        else b.insertAdjacentHTML('beforeend', `<em>${n}</em>`);
       } else if (em) em.remove();
     });
   }
@@ -1499,16 +1664,28 @@
   /** 顶栏音源下拉已移除，音源只由内容区切换条控制；保留空实现避免调用处报错 */
   function syncPlatformSel() {}
 
+  /**
+   * 只绑一次：renderContent() 只替换 #content，顶栏节点（#q / #sel-*）在多次
+   * renderContent 之间是同一个 DOM，重复 addEventListener 会让一次 Enter
+   * 触发 N 次搜索（N 个请求、N 个 toast）。节点被 render() 重建后标记自然消失。
+   */
+  function bindOnce(el, type, fn) {
+    if (!el) return;
+    const flag = '__bound_' + type;
+    if (el[flag]) return;
+    el[flag] = true;
+    el.addEventListener(type, fn);
+  }
+
   function bindContent() {
     const q = $('#q');
     if (q) {
-      q.addEventListener('input', () => { S.query = q.value; });
-      q.addEventListener('keydown', (e) => {
+      bindOnce(q, 'input', () => { S.query = q.value; });
+      bindOnce(q, 'keydown', (e) => {
         if (e.key === 'Enter') { e.preventDefault(); doSearch(e.ctrlKey); }
       });
     }
-    const bindSel = (sel, fn) => { const el = $(sel); if (el) el.addEventListener('change', () => fn(el.value)); };
-    bindSel('#sel-engine', (v) => { S.engine = v; API.storeSet({ engine: v }); if (S.query) doSearch(); });
+    const bindSel = (sel, fn) => { const el = $(sel); if (el) bindOnce(el, 'change', () => fn(el.value)); };
     bindSel('#sel-quality', (v) => { S.quality = v; P.setQuality(v); API.storeSet({ quality: v }); renderPlayerBar(); });
     bindSel('#set-quality', (v) => { S.quality = v; P.setQuality(v); API.storeSet({ quality: v }); renderPlayerBar(); });
     bindSel('#set-mode', (v) => { P.setMode(v); API.storeSet({ playMode: v }); renderPlayerBar(); });
@@ -1534,6 +1711,54 @@
     });
 
     $$('[data-cat]').forEach((b) => b.addEventListener('click', () => { S.settingCat = b.dataset.cat; renderContent(); }));
+
+    /* ---- 界面偏好开关（原来只有生成按钮、没有任何绑定，点了不生效） ---- */
+    const applyUiPrefs = () => {
+      const root = document.documentElement;
+      root.classList.toggle('no-anim', S.anim === false);
+      root.style.setProperty('--ly-scale', S.lyScale === false ? '0.86' : '1');
+      root.style.setProperty('--ly-align', S.lyAlign || 'center');
+    };
+    applyUiPrefs();
+    $$('[data-anim]').forEach((b) => b.addEventListener('click', () => {
+      S.anim = b.dataset.anim !== '0';
+      API.storeSet({ anim: S.anim });
+      applyUiPrefs();
+      renderContent();
+    }));
+    $$('[data-lyscale]').forEach((b) => b.addEventListener('click', () => {
+      S.lyScale = b.dataset.lyscale !== '0';
+      API.storeSet({ lyScale: S.lyScale });
+      applyUiPrefs();
+      renderContent();
+    }));
+    $$('[data-lyalign]').forEach((b) => b.addEventListener('click', () => {
+      S.lyAlign = b.dataset.lyalign;
+      API.storeSet({ lyAlign: S.lyAlign });
+      applyUiPrefs();
+      renderContent();
+    }));
+    $$('[data-lydrag]').forEach((b) => b.addEventListener('click', () => {
+      S.lyDrag = b.dataset.lydrag !== '0';
+      API.storeSet({ lyDrag: S.lyDrag });
+      renderContent();
+    }));
+    $$('[data-qtag]').forEach((b) => b.addEventListener('click', () => {
+      S.showQtag = b.dataset.qtag !== '0';
+      API.storeSet({ showQtag: S.showQtag });
+      renderContent();
+    }));
+    $$('[data-dbl]').forEach((b) => b.addEventListener('click', () => {
+      S.dblPlay = b.dataset.dbl !== '0';
+      API.storeSet({ dblPlay: S.dblPlay });
+      renderContent();
+    }));
+    $$('[data-pitch]').forEach((b) => b.addEventListener('click', () => {
+      const on = b.dataset.pitch !== '0';
+      P.setPreservesPitch(on);
+      API.storeSet({ preservesPitch: on });
+      renderContent();
+    }));
     $$('[data-theme-pick]').forEach((b) => b.addEventListener('click', () => {
       S.themePref = b.dataset.themePick;
       API.storeSet({ themePref: S.themePref });
@@ -1558,15 +1783,32 @@
     if (li) li.addEventListener('change', () => {
       const files = Array.from(li.files || []);
       if (!files.length) return;
-      S.localFiles = S.localFiles.concat(files.map((f) => ({
-        name: f.name,
-        size: (f.size / 1024 / 1024).toFixed(1) + ' MB',
-        file: f,
-        local: true,
-        songId: 'local:' + f.name,
-        platform: 'local',
-      })));
-      toast(`已导入 ${files.length} 个文件`, 'ok');
+      const idxOf = new Map(S.localFiles.map((x, i) => [x.songId, i]));
+      const added = [];
+      files.forEach((f) => {
+        const songId = 'local:' + f.name;
+        const at = idxOf.has(songId) ? idxOf.get(songId) : -1;
+        // 已有且 File 还在内存里 → 真重复，跳过（否则会出现两行同时高亮）。
+        // 只是重启后恢复的元数据（localFileByKey 里没有 File）→ 用这次选中的
+        // 同名文件把那一行补活，不能当重复丢掉，否则永远播不了。
+        if (at >= 0 && localFileByKey.has(songId)) return;
+        localFileByKey.set(songId, f);
+        const item = {
+          name: f.name,
+          size: (f.size / 1024 / 1024).toFixed(1) + ' MB',
+          file: f,
+          local: true,
+          songId,
+          platform: 'local',
+        };
+        if (at >= 0) S.localFiles[at] = item;
+        else { S.localFiles.push(item); idxOf.set(songId, S.localFiles.length - 1); }
+        added.push(item);
+      });
+      S.localFiles = S.localFiles.concat(added);
+      LS.set('hyw-local', S.localFiles.map((x) => ({ name: x.name, size: x.size, songId: x.songId })));
+      const skip = files.length - added.length;
+      toast(skip ? `已导入 ${added.length} 个（${skip} 个重复已跳过）` : `已导入 ${added.length} 个文件`, 'ok');
       renderContent();
     });
   }
@@ -1578,6 +1820,20 @@
         dragKind = 'prog';
         seekProgressAt(e);
         e.preventDefault();
+      });
+      // 键盘可达：←/→ ±5s，Home/End 首尾
+      prog.addEventListener('keydown', (e) => {
+        const a = P.audio;
+        if (!a || !a.duration) return;
+        const step = e.shiftKey ? 30 : 5;
+        let t = a.currentTime;
+        if (e.key === 'ArrowLeft') t -= step;
+        else if (e.key === 'ArrowRight') t += step;
+        else if (e.key === 'Home') t = 0;
+        else if (e.key === 'End') t = a.duration;
+        else return;
+        e.preventDefault();
+        P.seek(Math.max(0, Math.min(a.duration, t)));
       });
     }
     // 悬停音量按钮滚轮微调（规格 3.3）
@@ -1600,13 +1856,26 @@
     P.seek(ratio * (P.duration || 0));
   }
 
+  /** 音量落盘：拖动过程只记最后一次，松手再写（writeConfig 是同步写文件） */
+  function scheduleVolumeSave() {
+    if (volSaveTimer) clearTimeout(volSaveTimer);
+    volSaveTimer = setTimeout(() => {
+      volSaveTimer = 0;
+      API.storeSet({ volume: P.state.volume });
+    }, 300);
+  }
+  function flushVolumeSave() {
+    if (volSaveTimer) { clearTimeout(volSaveTimer); volSaveTimer = 0; }
+    API.storeSet({ volume: P.state.volume });
+  }
+
   function setVolumeAt(e) {
     const slider = $('#vp-slider');
     if (!slider) return;
     const r = slider.getBoundingClientRect();
     const v = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
     P.setVolume(v);
-    API.storeSet({ volume: v });
+    scheduleVolumeSave();
     syncVolumeUI();
   }
 
@@ -1632,7 +1901,61 @@
       if (dragKind === 'prog') seekProgressAt(e);
       else if (dragKind === 'vol') setVolumeAt(e);
     });
-    window.addEventListener('mouseup', () => { dragKind = null; });
+    window.addEventListener('mouseup', () => {
+      if (dragKind === 'vol') flushVolumeSave();
+      dragKind = null;
+    });
+    // 拖出窗口后松开，Electron 不会把 mouseup 送进来，状态会一直卡在拖动：
+    // 回到窗口后鼠标一动就继续 seek / 调音量。mouseleave + blur 双重兜底。
+    window.addEventListener('mouseleave', () => { dragKind = null; });
+    window.addEventListener('blur', () => { dragKind = null; });
+
+    // 双击播放（设置「双击自动播放」关闭时不响应）
+    document.addEventListener('dblclick', (ev) => {
+      if (S.dblPlay === false) return;
+      const rowEl = ev.target.closest('.row');
+      if (!rowEl || ev.target.closest('[data-act]')) return;
+      const i = Number(rowEl.dataset.idx);
+      const list = currentList();
+      if (list[i]) playFrom(list, i);
+    });
+
+    // 歌词拖拽调整进度：按住并在歌词行上移动即连续 seek（原来只有单击）
+    let lyDragging = false;
+    let lyLastSeek = 0;
+    const lyricSeekAt = (x, y) => {
+      const el = document.elementFromPoint(x, y);
+      const line = el && el.closest ? el.closest('[data-ly]') : null;
+      if (!line) return;
+      const now = Date.now();
+      if (now - lyLastSeek < 120) return;
+      lyLastSeek = now;
+      const i = Number(line.dataset.ly);
+      if (S.lyrics[i]) P.seek(S.lyrics[i].time);
+    };
+    document.addEventListener('pointerdown', (ev) => {
+      if (!S.lyDrag) return;
+      if (!ev.target.closest('.lyrics__body, .detail__lyrics')) return;
+      lyDragging = true;
+      lyricSeekAt(ev.clientX, ev.clientY);
+    });
+    document.addEventListener('pointermove', (ev) => {
+      if (!lyDragging) return;
+      lyricSeekAt(ev.clientX, ev.clientY);
+    });
+    window.addEventListener('pointerup', () => { lyDragging = false; });
+
+    // 歌词行键盘可达：Enter/空格跳转
+    document.addEventListener('keydown', (ev) => {
+      const line = ev.target.closest ? ev.target.closest('[data-ly]') : null;
+      if (!line) return;
+      if (ev.key !== 'Enter' && ev.key !== ' ') return;
+      ev.preventDefault();
+      // 不阻断冒泡的话，全局 Space（播放/暂停）也会跟着触发
+      ev.stopPropagation();
+      const i = Number(line.dataset.ly);
+      if (S.lyrics[i]) P.seek(S.lyrics[i].time);
+    });
 
     // 音量面板「点外面关闭」也只注册一次
     document.addEventListener('click', (ev) => {
@@ -1647,10 +1970,16 @@
   }
 
   document.addEventListener('click', async (e) => {
+    // 整个委托包一层 try/catch：内部大量 await API.*，一旦 reject，
+    // 后续 render/toast 都不会执行，界面会静默卡在「正在登录…」之类状态。
+    try {
     // 点击空白处收起顶栏下拉
-    if (S.qMenuOpen || S.sMenuOpen) {
-      const inside = e.target.closest('#qdrop') || e.target.closest('#sdrop');
-      if (!inside) { S.qMenuOpen = false; S.sMenuOpen = false; render(); return; }
+    if (S.qMenuOpen || S.sMenuOpen || S.eMenuOpen) {
+      const inside = e.target.closest('#qdrop') || e.target.closest('#sdrop') || e.target.closest('#edrop');
+      // 只关下拉，不要 return：否则「开着下拉点播放/下一首」第一次点击被吞掉
+      // 延迟 render：立刻重绘会把当前点击的 .row 节点替换掉，
+      // 后续 openSongMenu 拿到的是已脱离文档的节点（rect 全 0），菜单跑到左上角
+      if (!inside) { S.qMenuOpen = false; S.sMenuOpen = false; S.eMenuOpen = false; setTimeout(render, 0); }
     }
 
     const platBtn = e.target.closest('[data-plat]');
@@ -1666,7 +1995,14 @@
     if (cat) return; // 由 bindContent 处理
 
     const sideView = e.target.closest('[data-view]');
-    if (sideView) { S.view = sideView.dataset.view; render(); return; }
+    if (sideView) {
+      S.view = sideView.dataset.view;
+      render();
+      // 管理员会话只在启动时查一次，过期后设置页仍显示「已登录」。
+      // 进设置页时重新对一次（后台进行，不阻塞渲染）。
+      if (S.view === 'settings') refreshAdminSession();
+      return;
+    }
 
     const plCard = e.target.closest('[data-pl]');
     if (plCard && !e.target.closest('[data-act]')) {
@@ -1682,6 +2018,17 @@
     }
 
     // 音质下拉项
+    const ep = e.target.closest('[data-epick]');
+    if (ep) {
+      S.engine = ep.dataset.epick;
+      S.eMenuOpen = false;
+      API.storeSet({ engine: S.engine });
+      toast('搜索引擎：双引擎');
+      if (S.query) setTimeout(doSearch, 0);
+      render();
+      return;
+    }
+
     const qp = e.target.closest('[data-qpick]');
     if (qp) {
       S.quality = qp.dataset.qpick;
@@ -1702,15 +2049,31 @@
         : raw === 'local'
         ? await API.setServer('local')
         : await API.setServer(Number(raw) || 0);
+      if (!r || r.ok === false) {
+        // 主进程拒绝（例如本地音源已停用）时不能改界面状态，
+        // 否则会显示「已切换」但实际仍在原线路。
+        S.sMenuOpen = false;
+        toast((r && r.error) || '切换线路失败', 'err');
+        render();
+        return;
+      }
       S.serverAuto = raw === 'auto';
       S.serverLocal = raw === 'local';
+      // 换线路后旧缓存不再可信：自定义地址的 serverIdx 都是 -1，
+      // 不清理会让 B 地址命中 A 地址的搜索结果和「不可播」结论
+      searchCache.clear();
+      probeCache.clear();
+      API.setLocalMode(S.serverLocal);
       if (S.serverLocal) S.engine = 'local';
       else S.engine = 'default';
-      S.serverIdx = raw === 'auto' || raw === 'local' ? S.serverIdx : (Number(raw) || 0);
+      // 自动/本地没有「预设下标」：留着旧值会让「测试连接」去测上一条线路
+      S.serverIdx = raw === 'auto' || raw === 'local' ? -1 : (Number(raw) || 0);
       const p2 = S.serverPresets[S.serverIdx];
       S.serverLabel = S.serverLocal ? '本地（Beta）' : (S.serverAuto ? 'HYWmusic（自动）' : ((p2 && (p2.name || p2.label)) || presetLabel(p2)));
       S.serverFull = (r && r.label) || S.serverLabel;
       S.sMenuOpen = false;
+      // 旧线路的请求可能还在路上：不作废会把旧结果写进新线路界面
+      invalidateSearch();
       toast('已切换到 ' + S.serverLabel);
       render();
       // 线路变了，音源列表也要跟着变（服务端下发 / 本地引擎）
@@ -1721,8 +2084,8 @@
     const ly = e.target.closest('[data-ly]');
     if (ly && !e.target.closest('[data-act]')) {
       const i = Number(ly.dataset.ly);
-      if (S.lyrics[i] && S.lyDrag) P.seek(S.lyrics[i].time);
-      else if (S.lyrics[i]) P.seek(S.lyrics[i].time);
+      // 「拖拽歌词调整进度」关闭时，点击歌词不应跳转
+      if (S.lyDrag && S.lyrics[i]) P.seek(S.lyrics[i].time);
       return;
     }
 
@@ -1757,12 +2120,19 @@
     if (act === 'play-local') { const f = S.localFiles[idx]; if (f) playLocal(f, S.localFiles, idx); return; }
     if (act === 'play-pl') { const pl = S.playlists.find((p) => p.id === S.currentPlaylist); if (pl && pl.songs.length) playFrom(pl.songs, 0); return; }
     if (act === 'pick-local') { const i = $('#local-input'); if (i) i.click(); return; }
-    if (act === 'clear-local') { S.localFiles = []; renderContent(); return; }
+    if (act === 'clear-local') {
+      S.localFiles = [];
+      LS.set('hyw-local', []);
+      // File 对象存在 Map 里，不清会一直占内存
+      [...localFileByKey.keys()].forEach((k) => { if (String(k).startsWith('local:')) localFileByKey.delete(k); });
+      renderContent();
+      return;
+    }
     if (act === 'clear-downloads') { S.downloads = []; saveDownloads(); renderContent(); renderSideCounts(); return; }
 
     if (act === 'fav') { toggleFav(list[idx]); return; }
     if (act === 'fav-cur') { toggleFav(P.state.current); return; }
-    if (act === 'menu') { openSongMenu(list[idx], actEl); return; }
+    if (act === 'menu') { openSongMenu(list[idx], actEl, list, idx); return; }
 
     if (act === 'toggle') { P.toggle(); return; }
     if (act === 'next') { P.next(); return; }
@@ -1772,7 +2142,7 @@
     if (act === 'cardkey-verify') {
       const el = $('#cardkey-input');
       const r = await API.cardKeyVerify(el ? el.value : '');
-      if (r && r.ok) { S.cardKey = { active: true, masked: (r.info.key || '').slice(0, 3) + '****' + (r.info.key || '').slice(-3), tier: r.info.tier, expireAt: r.info.expireAt, releaseName: r.info.releaseName }; toast('卡密已激活', 'ok'); }
+      if (r && r.ok) { S.cardKey = { active: true, masked: r.info.masked || '', tier: r.info.tier, expireAt: r.info.expireAt, releaseName: r.info.releaseName }; toast('卡密已激活', 'ok'); }
       else toast((r && r.error) || '验证失败', 'err');
       renderContent();
       return;
@@ -1808,15 +2178,27 @@
       return;
     }
 
-    if (act === 'quality-menu') { S.qMenuOpen = !S.qMenuOpen; S.sMenuOpen = false; render(); return; }
-    if (act === 'server-menu') { S.sMenuOpen = !S.sMenuOpen; S.qMenuOpen = false; render(); return; }
+    if (act === 'quality-menu') { S.qMenuOpen = !S.qMenuOpen; S.sMenuOpen = false; S.eMenuOpen = false; render(); return; }
+    if (act === 'server-menu') { S.sMenuOpen = !S.sMenuOpen; S.qMenuOpen = false; S.eMenuOpen = false; render(); return; }
+    if (act === 'engine-menu') { S.eMenuOpen = !S.eMenuOpen; S.qMenuOpen = false; S.sMenuOpen = false; render(); return; }
     if (act === 'server-custom') {
       // 唯一需要用户输入真实地址的入口；输入结果直接交给主进程，不写入 S
       const u = prompt('请输入服务端 API 地址（仅本地保存，界面不会显示）', '');
       if (!u) return;
       const r = await API.setServer(u);
       S.serverLabel = (r && r.label) || '自定义线路';
+      // 自定义地址不属于任何预设：清掉本地/自动标记与旧下标，
+      // 否则引擎仍停在 local，顶栏线路名与「测试连接」都会沿用旧状态。
+      S.serverLocal = false;
+      S.serverAuto = false;
+      S.serverIdx = -1;
+      S.engine = 'default';
+      S.serverFull = (r && r.label) || S.serverLabel;
       S.sMenuOpen = false;
+      // 两条自定义地址的 lineKey 都是 p-1：不清缓存会串味
+      searchCache.clear();
+      probeCache.clear();
+      invalidateSearch();
       toast('已切换到 ' + S.serverLabel);
       render();
       // 线路变了，音源列表也要跟着变（服务端下发 / 本地引擎）
@@ -1825,18 +2207,31 @@
     }
     if (act === 'server-test') {
       toast('正在测试连接…');
-      const r = await API.testServer(S.serverIdx);
+      // 自定义/本地线路时 serverIdx 无意义：传空让主进程测当前实际地址
+      const target = Number.isInteger(S.serverIdx) && S.serverIdx >= 0 ? S.serverIdx : '';
+      const r = await API.testServer(target);
       toast(r && r.ok ? '连接正常：' + (r.label || S.serverLabel) : '连接失败：' + ((r && r.error) || '未知错误'), r && r.ok ? 'ok' : 'err');
       return;
     }
 
-    if (act === 'open-detail') { S.detailOpen = true; render(); return; }
+    if (act === 'open-detail') {
+      S.detailOpen = true;
+      // 这些浮层 z-index 都高于详情页，开着会盖住详情内容/关闭按钮
+      S.lyricsOpen = false;
+      S.showQueue = false;
+      S.showVolume = false;
+      $$('#qpanel, #vpanel').forEach((el) => el.remove());
+      render();
+      return;
+    }
     if (act === 'close-detail') { S.detailOpen = false; render(); return; }
 
     if (act === 'rate') {
       const opts = [0.5, 0.75, 1, 1.25, 1.5, 2];
-      const ni = (opts.indexOf(P.state.rate) + 1) % opts.length;
-      P.setRate(opts[ni]);
+      // 滑块可能给出 1.1 这种非预设值：取「下一个更大的档」，而不是 indexOf(-1)→0.5
+      const cur = P.state.rate;
+      const next = opts.find((x) => x > cur + 1e-6);
+      P.setRate(next == null ? opts[0] : next);
       API.storeSet({ rate: P.state.rate });
       renderPlayerBar();
       toast('倍速：' + P.state.rate.toFixed(2) + 'x');
@@ -1854,6 +2249,8 @@
 
     if (act === 'toggle-lyrics') {
       S.lyricsOpen = !S.lyricsOpen;
+      // 两个面板都在播放栏上方，同时开会互相遮挡
+      if (S.lyricsOpen) { S.showQueue = false; const q = $('#qpanel'); if (q) q.remove(); }
       const el = $('#lyrics');
       if (el) el.classList.toggle('open', S.lyricsOpen);
       if (S.lyricsOpen) { if (!S.lyrics.length) loadLyrics(P.state.current); else renderLyrics(); }
@@ -1862,12 +2259,14 @@
     }
     if (act === 'toggle-queue') {
       S.showQueue = !S.showQueue;
+      if (S.showQueue) { S.lyricsOpen = false; const ly = $('#lyrics'); if (ly) ly.classList.remove('open'); }
       if (S.showQueue) mountQueuePanel();
       else { const o = $('#qpanel'); if (o) o.remove(); }
+      renderPlayerBar(); // 按钮 on 状态要跟着变，否则要等别的动作触发重绘
       return;
     }
     if (act === 'clear-queue') { P.clearQueue(); mountQueuePanel(); renderContent(); return; }
-    if (act === 'rm-queue') { P.removeFromQueue(P.state.queue[idx]); mountQueuePanel(); renderContent(); return; }
+    if (act === 'rm-queue') { P.removeFromQueueAt(idx); mountQueuePanel(); renderContent(); return; }
 
     if (act === 'new-playlist') {
       const name = prompt('新建列表名称', `列表 ${S.playlists.length + 1}`);
@@ -1896,7 +2295,7 @@
     if (act === 'clear-list') {
       const which = actEl.dataset.list;
       if (which === '试听列表') { S.history = []; LS.set('hyw-history', []); }
-      else if (which === '我的收藏') { S.favorites = []; LS.set('hyw-favorites', []); }
+      else if (which === '我的收藏') { S.favorites = []; LS.set('hyw-favorites', []); renderPlayerBar(); }
       else if (which === '稍后播放') { S.later = []; LS.set('hyw-later', []); }
       else if (which === '历史记录') { S.history = []; LS.set('hyw-history', []); }
       renderContent(); renderSideCounts();
@@ -1910,6 +2309,13 @@
     }
     if (act === 'to-tray') { API.minimizeToTray(); return; }
     if (act === 'dl-song') { downloadSong(actEl.dataset.k); return; }
+    } catch (err) {
+      const msg = String((err && err.message) || err || '').replace(/^Error invoking remote method '[^']+':\s*/, '');
+      console.error('[ui] 操作失败:', err);
+      toast('操作失败：' + (msg || '请稍后重试'), 'err');
+      S.loading = false;
+      renderContent();
+    }
   });
 
   function mountVolumePanelRefresh() {
@@ -1924,6 +2330,8 @@
               ${icon('headphones', 15)}<span>${esc(d.label)}</span>${d.active ? icon('check', 14) : ''}
             </button>`).join('')
         : '<div class="vpanel__empty">未检测到可切换的输出设备</div>';
+    }).catch(() => {
+      if (box) box.innerHTML = '<div class="vpanel__empty">设备列表读取失败</div>';
     });
   }
 
@@ -1932,6 +2340,7 @@
     return {
       search: S.results,
       favorites: S.favorites,
+      'fav-lib': S.favorites,
       trial: S.history,
       history: S.history,
       later: S.later,
@@ -1956,7 +2365,10 @@
 
     const limit = S.limit || 30;
     const FIRST_LIMIT = 6; // 每平台 6 条，去重后通常 10-20 条
-    const cacheKey = `${kw}|${S.platform}|${S.engine}|${limit}`;
+    // 缓存必须区分线路：不同线路（预设/自动/本地/自定义）返回的曲库不同，
+    // 只按关键词缓存会让切线路后仍返回上一条线路的结果。
+    const lineKey = S.serverLocal ? 'local' : (S.serverAuto ? 'auto' : `p${S.serverIdx}`);
+    const cacheKey = `${kw}|${S.platform}|${S.engine}|${limit}|${lineKey}`;
 
     S.view = 'search'; S.error = ''; S.results = []; S.partial = false;
     const token = ++searchToken;
@@ -1969,8 +2381,10 @@
         S.loading = false;
         S.results = hit.data;
         S.resultMeta = hit.meta;
-        if (playFirst && S.results.length) { renderContent(); playFrom(S.results, 0); return; }
-        renderContent();
+        // 用 render() 而不是 renderContent()：侧栏高亮在 sideHtml 里，
+        // 只重绘 #content 会出现「内容已是搜索结果、侧栏还停在收藏」。
+        if (playFirst && S.results.length) { render(); playFrom(S.results, 0); return; }
+        render();
         return;
       }
     }
@@ -2030,18 +2444,25 @@
     const single = plats.length === 1;
     return new Promise((resolve) => {
       let settled = false;
-      const done = (res) => { if (!settled) { settled = true; resolve(res); } };
+      let timer = null;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        resolve(res);
+      };
       plats.forEach((p) => {
         API.search({ keyword: kw, platform: p, engine: S.engine, limit })
           .then((r) => {
-            if (!r) return;
-            if (single) { if (r.ok) done(r); return; }
-            if (r.ok && (r.data || []).length) done(r);
+            // 单平台：无论成功/失败都立即结束首批等待，失败就交给完整请求，
+            // 不能让 500 也白等满 8 秒。
+            if (single) { done(r || null); return; }
+            if (r && r.ok && (r.data || []).length) done(r);
           })
-          .catch(() => {});
+          .catch(() => { if (single) done(null); });
       });
-      // 8 秒还没人回来就放弃首批，交给完整请求
-      setTimeout(() => done(null), 8000);
+      // 8 秒还没人回来就放弃首批，交给完整请求（done 里会清掉这个 timer）
+      timer = setTimeout(() => done(null), 8000);
     });
   }
 
@@ -2074,19 +2495,31 @@
           const oldest = searchCache.keys().next().value;
           searchCache.delete(oldest);
         }
-        searchCache.set(cacheKey, { t: Date.now(), data: ranked, meta: S.resultMeta });
+        // 空结果不缓存：网络抖动一次会让「搜不到」持续 5 分钟
+        if (ranked.length) searchCache.set(cacheKey, { t: Date.now(), data: ranked, meta: S.resultMeta });
         renderContent();
-        probeAndRerank(kw, token);
+        probeAndRerank(kw, token, cacheKey);
         return;
       }
       if (isPrimary) {
         S.error = (res && res.error) || '搜索失败';
         S.loading = false;
         renderContent();
+      } else {
+        // 后台补全返回 ok:false 时不会抛异常，必须显式收尾，
+        // 否则 S.partial 一直为 true，底部「正在加载更多…」永久转圈。
+        S.partial = false;
+        S.loading = false;
+        renderContent();
       }
     } catch (err) {
       if (token !== searchToken) return;
-      if (!isPrimary) return;
+      if (!isPrimary) {
+        // 后台补全失败：必须停掉「正在加载更多…」，否则转圈会一直挂着
+        S.partial = false;
+        renderContent();
+        return;
+      }
       const msg = String((err && err.message) || err || '');
       const clean = msg.replace(/^Error invoking remote method '[^']+':\s*/, '');
       if (/超时|timeout/i.test(msg)) {
@@ -2105,10 +2538,24 @@
     if (!song || song.local) { S.lyrics = []; S.lyricIndex = -1; renderLyrics(); renderDetailLyrics(); return; }
     S.lyrics = []; S.lyricIndex = -1;
     renderLyrics(); renderDetailLyrics();
-    const res = await API.lyrics({
-      platform: song.platform, songId: song.songId,
-      name: song.name, singer: song.singer, duration: song.duration,
-    });
+    const wantKey = songKey(song);
+    let res = null;
+    try {
+      res = await API.lyrics({
+        platform: song.platform, songId: song.songId,
+        name: song.name, singer: song.singer, duration: song.duration,
+      });
+    } catch (err) {
+      // 歌词接口 reject（主进程超时/网络错误）时不能停在「暂无歌词」不管：
+      // 保持空态并记录，下一次切歌会重新请求。
+      console.warn('[lyrics] 请求失败:', err && err.message);
+      const cur = (window.Player && Player.state && Player.state.current) || null;
+      if (cur && songKey(cur) === wantKey) { renderLyrics(); renderDetailLyrics(); }
+      return;
+    }
+    // 请求期间可能已切歌：慢请求返回的旧歌词会覆盖当前歌曲的歌词
+    const cur = (window.Player && Player.state && Player.state.current) || null;
+    if (!cur || songKey(cur) !== wantKey) return;
     if (!res || !res.ok) { renderLyrics(); renderDetailLyrics(); return; }
     const main = window.LRC.parseLrc(res.data.lyrics);
     const trans = window.LRC.parseLrc(res.data.translation || '');
@@ -2118,23 +2565,47 @@
   }
 
   async function downloadSong(key) {
-    const song = [...S.results, ...S.history, ...S.favorites].find((x) => songKey(x) === key);
-    if (!song) return;
+    // 歌单 / 稍后播放 / 播放队列里的歌同样要能下载：只搜 results/history/favorites 会静默失效
+    const pool = [...S.results, ...S.history, ...S.favorites, ...(S.later || [])];
+    try { if (window.Player && Player.state && Array.isArray(Player.state.queue)) pool.push(...Player.state.queue); } catch (_) {}
+    // 自动换源后播放的是 alt 版本，它可能不在任何列表里（只在 state.current）：
+    // 不补进查找池会导致「正在播放的这首」反而下载提示找不到。
+    try { if (window.Player && Player.state && Player.state.current) pool.push(Player.state.current); } catch (_) {}
+    (S.playlists || []).forEach((pl) => { if (pl && Array.isArray(pl.songs)) pool.push(...pl.songs); });
+    const song = pool.find((x) => x && songKey(x) === key);
+    if (!song) { toast('没找到这首歌，请重新搜索后再下载', 'err'); return; }
+    if (!song.songId || song.platform === 'local') { toast('本地文件无需下载', 'err'); return; }
     const q = S.dlQuality || S.quality;
-    const res = await API.playUrl({
-      platform: song.platform, songId: song.songId, quality: API.apiQuality(q),
-      name: song.name, singer: song.singer,
-    });
+    let res = null;
+    try {
+      res = await API.playUrl({
+        platform: song.platform, songId: song.songId, quality: API.apiQuality(q),
+        name: song.name, singer: song.singer,
+      });
+    } catch (err) {
+      toast('取链失败：' + ((err && err.message) || '网络异常'), 'err');
+      return;
+    }
     if (!res || !res.ok) { toast('取链失败：' + ((res && res.error) || ''), 'err'); return; }
     toast('开始下载…');
-    const r = await API.download({
-      url: res.data.url,
-      name: `${song.name} - ${song.singer || '未知歌手'}`,
-      ext: API.extOf(q),
-    });
+    // 服务端拿不到所选档位会自动降级（res.data.actualQuality），
+    // 扩展名必须跟实际音质走，否则 320k MP3 会被存成 .flac 导致放不了
+    const actual = (res.data && res.data.actualQuality) || '';
+    const ext = actual ? API.extOfActual(actual) : API.extOf(q);
+    let r = null;
+    try {
+      r = await API.download({
+        url: res.data.url,
+        name: `${song.name} - ${song.singer || '未知歌手'}`,
+        ext,
+      });
+    } catch (err) {
+      toast('下载失败：' + ((err && err.message) || '网络异常'), 'err');
+      return;
+    }
     if (r && r.ok) {
       toast('已保存到：' + r.path, 'ok');
-      S.downloads = [{ name: `${song.name} - ${song.singer || ''}`, quality: API.qualityName(q), path: r.path, time: new Date().toLocaleString('zh-CN') }, ...S.downloads].slice(0, 200);
+      S.downloads = [{ name: `${song.name} - ${song.singer || ''}`, quality: actual || API.qualityName(q), path: r.path, time: new Date().toLocaleString('zh-CN') }, ...S.downloads].slice(0, 200);
       saveDownloads(); renderSideCounts();
       if (S.view === 'downloads') renderContent();
     } else if (r && !r.canceled) toast((r && r.error) || '下载失败', 'err');
@@ -2149,7 +2620,7 @@
     }
   }
 
-  function openSongMenu(song, anchor) {
+  function openSongMenu(song, anchor, list, index) {
     if (!song) return;
     closeSongMenu();
     const fav = isFav(song);
@@ -2164,7 +2635,7 @@
       <div class="smenu__sep"></div>
       <div class="smenu__label">加入列表</div>
       ${S.playlists.length
-        ? S.playlists.map((p) => `<button data-m="pl" data-pl="${esc(p.id)}">${icon('folder', 15)}${esc(p.name)}</button>`).join('')
+        ? S.playlists.map((p) => `<button data-m="pl" data-plid="${esc(p.id)}">${icon('folder', 15)}${esc(p.name)}</button>`).join('')
         : `<button data-m="newpl">${icon('plus', 15)}新建列表并加入</button>`}
       <div class="smenu__sep"></div>
       <button data-m="dl" data-k="${esc(songKey(song))}">${icon('download', 15)}下载</button>
@@ -2183,16 +2654,27 @@
       if (!b) return;
       const m = b.dataset.m;
       closeSongMenu();
-      if (m === 'play') P.playSong(song);
+      if (m === 'play') {
+        // 必须带上所在列表与下标：否则 next/prev 仍走上一批搜索结果，
+        // 本地歌还会被当成在线歌曲去取链。
+        const l = Array.isArray(list) ? list : currentList();
+        let i = (typeof index === 'number') ? index : -1;
+        if (!l[i] || songKey(l[i]) !== songKey(song)) i = l.findIndex((x) => x && songKey(x) === songKey(song));
+        if (i >= 0) playFrom(l, i);
+        else if (song.local) playLocal(song, [song], 0);
+        else P.playSong(song);
+      }
       if (m === 'next') { P.addToQueue(song, true); toast('已设为下一首播放', 'ok'); }
       if (m === 'later') addLater(song);
       if (m === 'fav') toggleFav(song);
-      if (m === 'pl') addToPlaylist(b.dataset.pl, song);
+      if (m === 'pl') addToPlaylist(b.dataset.plid, song);
       if (m === 'newpl') {
         const name = prompt('新建列表名称', `列表 ${S.playlists.length + 1}`);
         if (name) {
           const pl = { id: 'pl-' + Date.now().toString(36), name: name.slice(0, 20), songs: [song] };
-          S.playlists.push(pl); savePlaylists(); toast(`已加入「${pl.name}」`, 'ok'); renderSideCounts();
+          S.playlists.push(pl); savePlaylists(); toast(`已加入「${pl.name}」`, 'ok');
+          // 新建歌单后侧栏没有这一项：不重绘的话用户找不到刚建的列表
+          renderSideCounts(); render();
         }
       }
       if (m === 'dl') downloadSong(b.dataset.k);
@@ -2233,6 +2715,8 @@
     P.on('error', (msg) => toast(msg, 'err'));
     P.on('notice', (n) => toast(n.text, n.type));
     P.on('ended-all', () => toast('播放列表已播完'));
+    // next()/prev() 落到本地曲目时由 Player 发事件，这里接回 Blob 播放
+    P.on('local', (song) => { playLocal(song, null, null); });
   }
 
   /* ============================================================
@@ -2246,22 +2730,47 @@
       if (e.key === 'Escape') {
         if (S.detailOpen) { S.detailOpen = false; render(); return; }
         if (S.showVolume) { S.showVolume = false; const p = $('#vpanel'); if (p) p.remove(); return; }
+        // 快捷键表写着「Esc 关闭弹层」，队列与顶栏下拉也要能关
+        if (S.showQueue) { S.showQueue = false; const q = $('#qpanel'); if (q) q.remove(); renderPlayerBar(); return; }
+        if (S.qMenuOpen || S.sMenuOpen || S.eMenuOpen) { S.qMenuOpen = false; S.sMenuOpen = false; S.eMenuOpen = false; render(); return; }
         closeSongMenu();
         if (document.fullscreenElement) document.exitFullscreen();
         return;
       }
-      if (e.key === 'F11') { e.preventDefault(); document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen(); return; }
+      if (e.key === 'F11') {
+        e.preventDefault();
+        if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        else document.documentElement.requestFullscreen().catch(() => {});
+        return;
+      }
       if (e.key === 'Backspace' && !typing) { if (S.view === 'playlist') { S.view = 'playlists'; render(); } return; }
 
       if (typing) return;
 
-      if (e.code === 'Space') { e.preventDefault(); P.toggle(); return; }
+      if (e.code === 'Space') {
+        // 焦点在按钮/输入上时，空格是「激活该控件」，不该再切播放
+        const tag = (e.target && e.target.tagName) || '';
+        if (/button|input|select|textarea|a/i.test(tag)) return;
+        e.preventDefault();
+        P.toggle();
+        return;
+      }
       if (e.ctrlKey && e.key === 'ArrowRight') { e.preventDefault(); P.next(); return; }
       if (e.ctrlKey && e.key === 'ArrowLeft') { e.preventDefault(); P.prev(); return; }
-      if (e.ctrlKey && e.key === 'ArrowUp') { e.preventDefault(); P.setVolume(P.state.volume + 0.05); syncVolumeUI(); renderPlayerBar(); return; }
-      if (e.ctrlKey && e.key === 'ArrowDown') { e.preventDefault(); P.setVolume(P.state.volume - 0.05); syncVolumeUI(); renderPlayerBar(); return; }
+      if (e.ctrlKey && e.key === 'ArrowUp') { e.preventDefault(); P.setVolume(P.state.volume + 0.05); API.storeSet({ volume: P.state.volume }); syncVolumeUI(); renderPlayerBar(); return; }
+      if (e.ctrlKey && e.key === 'ArrowDown') { e.preventDefault(); P.setVolume(P.state.volume - 0.05); API.storeSet({ volume: P.state.volume }); syncVolumeUI(); renderPlayerBar(); return; }
       if (e.ctrlKey && (e.key === 'f' || e.key === 'F')) { e.preventDefault(); const q = $('#q'); if (q) { q.focus(); q.select(); } return; }
-      if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) { e.preventDefault(); S.lyricsOpen = !S.lyricsOpen; const el = $('#lyrics'); if (el) el.classList.toggle('open', S.lyricsOpen); if (S.lyricsOpen && !S.lyrics.length) loadLyrics(P.state.current); renderPlayerBar(); return; }
+      if (e.ctrlKey && (e.key === 'l' || e.key === 'L')) {
+        e.preventDefault();
+        S.lyricsOpen = !S.lyricsOpen;
+        if (S.lyricsOpen) { S.showQueue = false; const q = $('#qpanel'); if (q) q.remove(); }
+        const el = $('#lyrics');
+        if (el) el.classList.toggle('open', S.lyricsOpen);
+        // 与播放栏按钮保持一致：已加载歌词时也要重绘，否则会停在顶部且没有高亮行
+        if (S.lyricsOpen) { if (!S.lyrics.length) loadLyrics(P.state.current); else renderLyrics(); }
+        renderPlayerBar();
+        return;
+      }
       if (e.ctrlKey && e.shiftKey && (e.key === 'P' || e.key === 'p')) {
         e.preventDefault();
         const order = API.PLAY_MODES.map((m) => m.id);
@@ -2272,6 +2781,16 @@
       }
       if (e.ctrlKey && (e.key === 'd' || e.key === 'D')) { e.preventDefault(); if (P.state.current) downloadSong(songKey(P.state.current)); return; }
     });
+  }
+
+  /** 重新拉取管理员会话（启动时 + 每次进设置页），避免过期后仍显示已登录 */
+  function refreshAdminSession() {
+    API.adminSession().then((as) => {
+      const next = as && as.loggedIn ? { loggedIn: true, user: as.user } : { loggedIn: false, user: null };
+      const changed = JSON.stringify(next) !== JSON.stringify(S.admin || {});
+      S.admin = next;
+      if (changed && S.view === 'settings') renderContent();
+    }).catch(() => {});
   }
 
   /* ============================================================
@@ -2291,8 +2810,11 @@
     if (info) { S.version = info.version; S.baseLabel = info.baseLabel || ''; }
     S.themePref = st.themePref || 'auto';
     if (st.quality) S.quality = st.quality;
-    // 搜索默认「全部」音源：不恢复上次选择，避免用户下次打开只剩单平台
-    S.platform = 'all';
+    // 把保存的音质同步给播放器，否则 P.state.quality 永远是硬编码的 320k
+    P.setQuality(S.quality);
+    // 恢复用户设置的默认音源；没设置过才用「全部」
+    // 白名单从 PLATFORMS 派生：曾把汽水写成 qz（服务端实际是 qs），保存后会被判非法回落 all
+    S.platform = (st.platform && API.PLATFORMS.some((p) => p.id === st.platform)) ? st.platform : 'all';
     if (st.engine) S.engine = st.engine;
     if (st.playMode) P.setMode(st.playMode);
     if (typeof st.volume === 'number') P.setVolume(st.volume);
@@ -2306,6 +2828,7 @@
     if (typeof st.lyScale === 'boolean') S.lyScale = st.lyScale;
     if (st.lyAlign) S.lyAlign = st.lyAlign;
     if (typeof st.lyDrag === 'boolean') S.lyDrag = st.lyDrag;
+    if (typeof st.preservesPitch === 'boolean') P.setPreservesPitch(st.preservesPitch);
     closePrefs = cp || { action: 'tray', askDisabled: false };
 
     // 服务端线路：只取展示别名，渲染进程不保存真实地址
@@ -2316,12 +2839,18 @@
       const cur = S.serverPresets[S.serverIdx] || S.serverPresets[0];
       S.serverAuto = srv.auto !== false;
       S.serverLocal = srv.local === true;
+      API.setLocalMode(S.serverLocal);
       // 本地模式只能用自研引擎；HYWmusic 线路统一走「双引擎」
       // （lx 与 api 并发同时搜；旧配置里的 lx / api / auto 一并迁移过来）
       if (S.serverLocal) S.engine = 'local';
       else S.engine = 'default';
       // 自动模式只显示「自动」，具体命中哪条线路放到 tooltip
-      S.serverLabel = S.serverLocal ? '本地（Beta）' : (S.serverAuto ? 'HYWmusic（自动）' : ((cur && (cur.name || cur.label)) || srv.alias || '默认线路'));
+      // index === -1 是自定义地址：不能拿预设[0]的名字顶替
+      S.serverLabel = S.serverLocal
+        ? '本地（Beta）'
+        : (S.serverAuto
+          ? 'HYWmusic（自动）'
+          : (srv.index === -1 ? '自定义线路' : ((cur && (cur.name || cur.label)) || srv.alias || '默认线路')));
       S.serverFull = srv.label || srv.alias || '';
     }
 
@@ -2357,9 +2886,7 @@
 
     // 登录态不影响首屏，后台补（打开设置页时已有值）
     API.cardKeyStatus().then((k) => { S.cardKey = k || { active: false }; }).catch(() => {});
-    API.adminSession().then((as) => {
-      S.admin = as && as.loggedIn ? { loggedIn: true, user: as.user } : { loggedIn: false, user: null };
-    }).catch(() => {});
+    refreshAdminSession();
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);

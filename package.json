@@ -1,7 +1,7 @@
 {
   "name": "hywmusic-desktop",
   "productName": "HYWmusic",
-  "version": "2.0.0-beta2",
+  "version": "2.0.0-rc1",
   "description": "HYWmusic 何意味音乐 · 智能音源聚合服务桌面客户端",
   "main": "main.js",
   "author": "BennerRock",
@@ -16,7 +16,7 @@
     "productName": "HYWmusic",
     "copyright": "Copyright © 2026 BennerRock",
     "directories": {
-      "output": "../version/v2.0.0-beta2",
+      "output": "dist",
       "buildResources": "build"
     },
     "files": [
@@ -40,21 +40,6 @@
       ],
       "icon": "build/icon.ico"
     },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": false,
-      "allowElevation": true,
-      "allowToChangeInstallationDirectory": true,
-      "createDesktopShortcut": true,
-      "createStartMenuShortcut": true,
-      "shortcutName": "HYWmusic",
-      "installerIcon": "build/icon.ico",
-      "uninstallerIcon": "build/icon.ico",
-      "installerHeaderIcon": "build/icon.ico",
-      "deleteAppDataOnUninstall": false,
-      "language": "2052",
-      "artifactName": "HYWmusic-Setup-${version}.${ext}"
-    },
     "portable": {
       "artifactName": "HYWmusic-Portable-${version}.${ext}",
       "unpackDirName": "HYWmusic",
@@ -64,6 +49,7 @@
     "asar": true
   },
   "devDependencies": {
+    "@electron/asar": "^3.4.1",
     "@electron/packager": "^18.3.6",
     "electron": "^33.2.1",
     "electron-builder": "^26.15.3"
